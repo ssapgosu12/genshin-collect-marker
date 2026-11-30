@@ -32,9 +32,11 @@ import cv2
 from official_mark import RegistrationSession, collectible_place
 
 ROOT = Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parent
-APP_VERSION = '0.2.0-rc3'
+APP_VERSION = '0.2.0-rc5'
 PATCH_NOTES = (
     '2026-12-01\n'
+    '• 수집 완료 팝업의 유지·페이드 시간을 1.5배로 늘렸습니다.\n'
+    '• 마커 위의 수락 대기 말풍선을 본체에 붙은 표시로 함께 처리합니다.\n'
     '• 등록 완료 알림에 공식 지도 위치와 마킹한 수집품을 표시합니다.\n'
     '• 지도 아이콘에 붙은 위·아래 화살표와 지하 표기를 함께 인식합니다.\n'
     '• 미니맵이 보이는 화면에서 왼쪽 세로선을 큰 지도 줌 막대로 오인하는 경우를 줄였습니다.\n'
@@ -513,7 +515,31 @@ def mark_attached_overlays(work,gray,white,mask,x,y,w,h):
     for _,cx,cy,shape in best.values():
         th,tw=shape.shape
         mask[cy:cy+th,cx:cx+tw] |= shape
-    return [name.removeprefix('attach_') for name in best]
+    attachments=[name.removeprefix('attach_') for name in best]
+    # Search the blue text balloon only above an already matched map marker.
+    # Its width varies with the UI language, while height follows the marker.
+    left=max(0,math.floor(x+w/2-span*4))
+    right=min(work.shape[1],math.ceil(x+w/2+span*4))
+    top=max(0,math.floor(y-span*1.6))
+    bottom=min(work.shape[0],math.floor(y-span*.18))
+    area=work[top:bottom,left:right]
+    if area.size:
+        hsv=cv2.cvtColor(area,cv2.COLOR_RGB2HSV)
+        blue=cv2.inRange(hsv,(94,120,155),(114,255,255))
+        joined=cv2.morphologyEx(blue,cv2.MORPH_CLOSE,np.ones((3,5),np.uint8))
+        contours,_=cv2.findContours(joined,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
+        for contour in contours:
+            bx,by,bw,bh=cv2.boundingRect(contour)
+            if not (span*1.2<=bw<=span*8 and span*.25<=bh<=span*1.5 and bw>=bh*2):continue
+            if abs(left+bx+bw/2-(x+w/2))>span or y-(top+by+bh)>span*.85:continue
+            rectangle=joined[by:by+bh,bx:bx+bw]
+            pixels=work[top+by:top+by+bh,left+bx:left+bx+bw]
+            text=(pixels.min(axis=2)>=160)&(pixels.max(axis=2)-pixels.min(axis=2)<90)
+            if np.mean(rectangle>0)<.68 or np.mean(text)<.012:continue
+            mask[top+by:top+by+bh,left+bx:left+bx+bw]=255
+            attachments.append('awaiting_acceptance')
+            break
+    return attachments
 
 
 def overlay_ring_mask(image):
@@ -613,7 +639,9 @@ def normalize_map_overlays(rgb,minimap):
         body,separator,variant=name.partition('__')
         markers.append(body)
         mask[y:y+h,x:x+w] |= shape
-        attachments=variant.split('_') if separator else mark_attached_overlays(work,gray,white,mask,x,y,w,h)
+        attachments=variant.split('_') if separator else []
+        attachments+=mark_attached_overlays(work,gray,white,mask,x,y,w,h)
+        attachments=list(dict.fromkeys(attachments))
         if attachments:variants.append({'body':body,'attachments':attachments})
     usable_pixels=mask.size
     if minimap:
@@ -1608,7 +1636,9 @@ class App:
                 continue
             payload=notification(kind,text)
             if payload:
-                self.toast.show(payload,self.settings['notification_hold'],self.settings['notification_fade'],preview=preview)
+                duration_scale=1.5 if kind=='registered' else 1.0
+                self.toast.show(payload,self.settings['notification_hold']*duration_scale,
+                                self.settings['notification_fade']*duration_scale,preview=preview)
             clip=select_sound(self.sound_bank,self.settings,kind) if kind!='error' or text.startswith('미등록') else None
             if clip:self.play_clip(clip)
             if payload or self.status.get()=='시작 중…':
