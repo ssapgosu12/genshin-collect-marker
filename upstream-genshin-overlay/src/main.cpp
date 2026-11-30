@@ -36,9 +36,10 @@ static int locateImage(const std::string& imagePath, double px = -1, double py =
         return 1;
     }
 
+    const bool playerAnchor = px >= 0;
     if (px < 0) { px = image.cols / 2.0; py = image.rows / 2.0; }
     if (!(px >= 0 && py >= 0 && px < image.cols && py < image.rows)) return 1;
-    MapLocator::Result result = index.Match(image, px, py);
+    MapLocator::Result result = index.Match(image, px, py, false, true, playerAnchor);
     if (!result.found) {
         std::cout << "No map found (" << result.inliers << " inliers)" << std::endl;
         return 2;
@@ -171,6 +172,29 @@ static int replayMinimap(const std::string& folder, const std::string& outPath, 
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--update-map") {
+        try {
+            const std::filesystem::path folder(argv[2]);
+            auto progress = [](const char* stage, int percent) {
+                std::cout << stage << " " << percent << "%" << std::endl;
+            };
+            if (!MapData::ensure(folder, progress, nullptr, true)) return 1;
+            MapLocator::Index index;
+            std::cout << "Validating map index" << std::endl;
+            if (!index.Load(folder / "manifest.tsv")) return 1;
+            auto manifest = MapData::readManifest(folder);
+            if (manifest.grids.empty()) return 1;
+            for (const auto& [id, grid] : manifest.grids) {
+                if (!std::filesystem::exists(MapData::wholeMapPath(folder, grid)) &&
+                    !MapData::makeWholeMap(folder, id, grid)) return 1;
+            }
+            std::cout << "Map update verified" << std::endl;
+            return 0;
+        } catch (const std::exception& e) {
+            std::cerr << e.what() << std::endl;
+            return 1;
+        }
+    }
     if (argc >= 4 && std::string(argv[1]) == "--minimap-replay") {
         return replayMinimap(argv[2], argv[3], argc >= 5 ? std::stod(argv[4]) : 5.0, argc >= 6 && std::string(argv[5]) == "timed");
     }

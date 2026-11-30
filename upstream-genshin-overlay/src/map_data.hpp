@@ -130,7 +130,7 @@ namespace MapData {
 
     // What the app runs on startup. Returns false only when there's nothing usable,
     // with no internet it keeps using whatever is already in the folder.
-    extern bool ensure(const std::filesystem::path& folder, const Progress& progress, const std::atomic<bool>* cancel = nullptr);
+    extern bool ensure(const std::filesystem::path& folder, const Progress& progress, const std::atomic<bool>* cancel = nullptr, bool requireOnline = false);
 
     // --make-index: downloads everything, builds the index and writes the two
     // release files and the small whole maps to folder/out. Returns 3 when the published index is already current.

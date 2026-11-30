@@ -505,7 +505,7 @@ namespace MapLocator {
     // units) for the best few. Keeps the best surface fit and best floor fit.
     // subset maps local train indices back to global ones for the local fallback.
     void Index::TryMatch(const std::vector<cv::Point2f>& queryPoints, const std::vector<std::vector<cv::DMatch>>& knn,
-        const std::vector<int>* subset, Fit& surface, Fit& floor) {
+        const std::vector<int>* subset, Fit& surface, Fit& floor, double minSpread) {
         std::map<int, std::vector<std::pair<int, int>>> byPiece;
         for (const auto& m : knn) {
             if (m.size() < 2 || m[0].distance >= RATIO * m[1].distance) continue;
@@ -544,6 +544,15 @@ namespace MapLocator {
             int count = cv::countNonZero(inliers);
             Fit& target = m_pieces[order[i].second].groupId == 0 ? surface : floor;
             if (count > target.inliers) {
+                if (minSpread > 0.0) {
+                    std::vector<cv::Point2f> support;
+                    support.reserve(count);
+                    for (size_t j = 0; j < src.size(); ++j) {
+                        if (inliers.at<unsigned char>((int)j)) support.push_back(src[j]);
+                    }
+                    const cv::Size2f spread = cv::minAreaRect(support).size;
+                    if (std::min(spread.width, spread.height) < minSpread) continue;
+                }
                 target.inliers = count;
                 target.piece = order[i].second;
                 target.transform = transform;
@@ -551,17 +560,17 @@ namespace MapLocator {
         }
     }
 
-    Result Index::Match(const cv::Mat& bgr, double cx, double cy, bool fast, bool searchNearLast) {
+    Result Index::Match(const cv::Mat& bgr, double cx, double cy, bool fast, bool searchNearLast, bool playerAnchor) {
         if (!IsReady()) return Result();
         try {
-            return MatchImpl(bgr, cx, cy, fast, searchNearLast);
+            return MatchImpl(bgr, cx, cy, fast, searchNearLast, playerAnchor);
         }
         catch (...) {
             return Result();
         }
     }
 
-    Result Index::MatchImpl(const cv::Mat& screen, double cx, double cy, bool fast, bool searchNearLast) {
+    Result Index::MatchImpl(const cv::Mat& screen, double cx, double cy, bool fast, bool searchNearLast, bool playerAnchor) {
         int w = screen.cols, h = screen.rows;
         if (w < 64 || h < 64) return Result();
 
@@ -599,7 +608,15 @@ namespace MapLocator {
             m_maskHeight = h;
         }
 
-        const cv::Mat& mask = m_matchMask;
+        cv::Mat mask = m_matchMask;
+        double minSpread = 0.0;
+        if (playerAnchor) {
+            // Fit the map using visible terrain even when the player is inside a covered region.
+            // Exclude the arrow/cursor from SIFT and reject fits supported by a narrow strip.
+            mask = m_matchMask.clone();
+            cv::circle(mask, cv::Point(cvRound(cx), cvRound(cy)), cvRound(h * 0.038), cv::Scalar(0), cv::FILLED);
+            minSpread = h * 0.04;
+        }
 
         cv::Mat grayFull;
         cv::cvtColor(screen, grayFull, cv::COLOR_BGR2GRAY);
@@ -636,7 +653,7 @@ namespace MapLocator {
                 if (features(graySource, widths[i], query)) {
                     std::vector<std::vector<cv::DMatch>> knn;
                     Knn(query.descriptors, knn);
-                    TryMatch(query.points, knn, nullptr, surface, floor);
+                    TryMatch(query.points, knn, nullptr, surface, floor, minSpread);
                     if (keep) keep->push_back(std::move(query));
                 }
                 if (strongest() >= STRONG_INLIERS || widths[i] >= w) break;
@@ -673,7 +690,7 @@ namespace MapLocator {
                 for (const auto& query : contrast) {
                     std::vector<std::vector<cv::DMatch>> knn;
                     matcher.knnMatch(query.descriptors, sub, knn, 2);
-                    TryMatch(query.points, knn, &subset, surface, floor);
+                    TryMatch(query.points, knn, &subset, surface, floor, minSpread);
                 }
             }
         }

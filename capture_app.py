@@ -17,6 +17,7 @@ import uuid
 import asyncio
 import math
 from contextlib import nullcontext
+from functools import lru_cache
 import winsound
 import random
 import wave
@@ -25,12 +26,20 @@ from zoneinfo import ZoneInfo
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-from PIL import Image, ImageChops, ImageEnhance
+from PIL import Image, ImageChops, ImageEnhance, ImageDraw, ImageTk
 import numpy as np
 import cv2
-from official_mark import RegistrationSession
+from official_mark import RegistrationSession, collectible_place
 
 ROOT = Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parent
+APP_VERSION = '0.2.0-rc3'
+PATCH_NOTES = (
+    '2026-12-01\n'
+    '• 등록 완료 알림에 공식 지도 위치와 마킹한 수집품을 표시합니다.\n'
+    '• 지도 아이콘에 붙은 위·아래 화살표와 지하 표기를 함께 인식합니다.\n'
+    '• 미니맵이 보이는 화면에서 왼쪽 세로선을 큰 지도 줌 막대로 오인하는 경우를 줄였습니다.\n'
+    '• 원본 위치 인식에 실패하면 표식을 보정한 화면으로 다시 시도합니다.'
+)
 CAPTURES = ROOT / 'captures'
 EXE = ROOT / 'upstream-genshin-overlay/build/Release/genshin-overlay.exe'
 HDR_EXE = ROOT / 'build-work/capture-hdr.exe'
@@ -39,6 +48,7 @@ RAW_DAYS = 21
 CAPTURE_DELAY = .300
 SETTINGS = ROOT/'capture-settings.json'
 SOUNDS = ROOT/'sounds'
+MAP_OVERLAY_TEMPLATES = ROOT/'map-overlay-templates.npz'
 VOICE_CHARACTERS = {'klee':'클레','nahida':'나히다','kachina':'카치나','furina':'푸리나',
     'linnea':'린네아','noelle':'노엘','sucrose':'설탕','diona':'디오나','yae':'야에 미코',
     'raiden':'라이덴 쇼군','ayaka':'아야카','vesna':'베스나','citlali':'시틀라리',
@@ -168,6 +178,56 @@ def notification(kind,text):
     return None
 
 
+def marked_map_preview(target,location):
+    """Render official cached map art around the confirmed collectible coordinate."""
+    folder=EXE.parent/'map_data'
+    lines=(folder/'manifest.tsv').read_text(encoding='utf8').splitlines()
+    grid=next(row.split('\t') for row in lines if row.startswith('grid\t'+str(int(target['map']))+'\t'))
+    _,_,columns,rows,size,origin_x,origin_y,relative=grid
+    columns,rows,size=int(columns),int(rows),int(size)
+    center_x=float(target['x'])+float(origin_x)
+    center_y=float(target['y'])+float(origin_y)
+    width,height=800,450
+    left,top=math.floor(center_x-width/2),math.floor(center_y-height/2)
+    terrain=Image.new('RGB',(width,height),'#233c48')
+    loaded=0
+    tile_dir=(folder/relative).resolve()
+    if not tile_dir.is_relative_to(folder.resolve()):raise ValueError('잘못된 지도 이미지 경로')
+    for ty in range(max(0,top//size),min(rows-1,(top+height-1)//size)+1):
+        for tx in range(max(0,left//size),min(columns-1,(left+width-1)//size)+1):
+            path=tile_dir/f'{tx}_{ty}.webp'
+            if not path.is_file() or path.stat().st_size==0:continue
+            with Image.open(path) as tile:
+                terrain.paste(tile.convert('RGB'),(tx*size-left,ty*size-top))
+            loaded+=1
+    if not loaded:raise ValueError('지도 미리보기 이미지가 없습니다.')
+    layer_shown=False
+    if target.get('underground') and int(location.get('floor',0))>0:
+        layer=next((line.split('\t') for line in lines if line.startswith('image\t') and
+                    line.split('\t')[1:4]==[str(int(target['map'])),str(int(location['group'])),str(int(location['floor']))]),None)
+        if layer is not None:
+            path=(folder/layer[6]).resolve()
+            if path.is_relative_to(folder.resolve()) and path.is_file():
+                with Image.open(path) as image:
+                    overlay=image.convert('RGBA')
+                    lx,ly=float(layer[4]),float(layer[5])
+                    rx,ry=(float(layer[7]),float(layer[8])) if len(layer)>8 else (lx+overlay.width,ly+overlay.height)
+                    if rx>lx and ry>ly:
+                        overlay=overlay.transform((width,height),Image.Transform.AFFINE,
+                            (overlay.width/(rx-lx),0,(left-float(origin_x)-lx)*overlay.width/(rx-lx),
+                             0,overlay.height/(ry-ly),(top-float(origin_y)-ly)*overlay.height/(ry-ly)),Image.Resampling.BILINEAR)
+                        terrain=Image.blend(terrain,Image.new('RGB',terrain.size,'#17212a'),.45)
+                        terrain.paste(overlay,(0,0),overlay)
+                        layer_shown=True
+    result=terrain.resize((320,180),Image.Resampling.LANCZOS)
+    draw=ImageDraw.Draw(result)
+    x=(center_x-left)*320/width;y=(center_y-top)*180/height
+    draw.ellipse((x-11,y-11,x+11,y+11),fill='#e94f38',outline='white',width=3)
+    draw.line((x-4,y,x-1,y+3,x+5,y-4),fill='white',width=2)
+    result.info['underground_layer']=layer_shown
+    return result
+
+
 class StatusToast:
     """A reusable click-through, non-activating status window; no game hooks."""
     def __init__(self,parent):
@@ -177,9 +237,13 @@ class StatusToast:
         self.window.withdraw()
         self.window.overrideredirect(True)
         self.window.attributes('-topmost',True)
-        self.title=tk.Label(self.window,font=('',16,'bold'),fg='white',anchor='w')
+        self.content=tk.Frame(self.window)
+        self.content.pack(side='left',fill='both',expand=True)
+        self.preview=tk.Label(self.window,borderwidth=0)
+        self.preview_image=None
+        self.title=tk.Label(self.content,font=('',16,'bold'),fg='white',anchor='w')
         self.title.pack(fill='x',padx=16,pady=(12,3))
-        self.detail=tk.Label(self.window,font=('',11),fg='white',wraplength=420,justify='left',anchor='w')
+        self.detail=tk.Label(self.content,font=('',11),fg='white',wraplength=420,justify='left',anchor='w')
         self.detail.pack(fill='x',padx=16,pady=(0,12))
         self.u=C.WinDLL('user32',use_last_error=True)
         self.u.GetParent.argtypes=[W.HWND]
@@ -202,14 +266,21 @@ class StatusToast:
         self.u.SetWindowLongPtrW(self.hwnd,-8,0)
         self.timer=None
 
-    def show(self,payload,hold_seconds=5.0,fade_seconds=1.0):
+    def show(self,payload,hold_seconds=5.0,fade_seconds=1.0,preview=None):
         title,detail,color,_duration=payload
         if self.timer:
             self.parent.after_cancel(self.timer)
             self.timer=None
         self.window.configure(bg=color)
+        self.content.configure(bg=color)
         self.title.configure(text=title,bg=color)
         self.detail.configure(text=detail,bg=color)
+        self.preview.pack_forget()
+        self.preview_image=None
+        if preview is not None:
+            self.preview_image=ImageTk.PhotoImage(preview,master=self.window)
+            self.preview.configure(image=self.preview_image,bg=color)
+            self.preview.pack(side='right',padx=(0,12),pady=12)
         class Info(C.Structure):
             _fields_=[('size',W.DWORD),('monitor',W.RECT),('work',W.RECT),('flags',W.DWORD)]
         info=Info()
@@ -217,7 +288,8 @@ class StatusToast:
         handle=self.u.MonitorFromWindow(self.u.GetForegroundWindow(),2)
         if not self.u.GetMonitorInfoW(handle,C.byref(info)):
             return
-        width,height=460,116
+        width,height=(660,204) if preview is not None else (460,116)
+        self.detail.configure(wraplength=285 if preview is not None else 420)
         x,y=info.monitor.right-width-24,info.monitor.bottom-height-100
         self.window.geometry(f'{width}x{height}+{max(0,x)}+{max(0,y)}')
         self.window.deiconify()
@@ -315,14 +387,28 @@ def big_map_marker(frame):
     mask=cv2.erode(mask,np.ones((3,3),np.uint8))
     contours,_=cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
     candidates=[]
+    cursor_candidates=[]
+    # The gamepad cursor is a white ring around the cyan player arrow.
+    # Look for the pair anywhere on the map and keep the arrow as the anchor.
+    white=(rgb.min(axis=2)>=212)&((rgb.max(axis=2)-rgb.min(axis=2))<34)
+    angles=np.arange(24)*2*np.pi/24
+    radii=np.arange(13,23)
+    ring_x=np.rint(np.cos(angles[:,None])*radii).astype(int)
+    ring_y=np.rint(np.sin(angles[:,None])*radii).astype(int)
     for contour in contours:
         x,y,w,h=cv2.boundingRect(contour)
         area=cv2.contourArea(contour)
-        polygon=cv2.approxPolyDP(contour,.06*cv2.arcLength(contour,True),True)
         if x<rgb.shape[1]*.15 and y<240:continue
-        if 15<=w<=38 and 15<=h<=38 and 100<=area<=600 and len(polygon) in (3,4):
-            (cx,cy),_=cv2.minEnclosingCircle(contour)
-            candidates.append((cx/scale,cy/scale))
+        if not (12<=w<=38 and 12<=h<=38 and 75<=area<=600):continue
+        polygon=cv2.approxPolyDP(contour,.06*cv2.arcLength(contour,True),True)
+        (cx,cy),_=cv2.minEnclosingCircle(contour)
+        point=(cx/scale,cy/scale)
+        if 15<=w and 15<=h and 100<=area and len(polygon) in (3,4):candidates.append(point)
+        center_x,center_y=round(cx),round(cy)
+        if not (len(polygon) in (3,4) and 25<=center_x<rgb.shape[1]-25 and 25<=center_y<695):continue
+        if any(np.count_nonzero(white[center_y+dy+ring_y,center_x+dx+ring_x].any(axis=1))>=20
+               for dx in (-3,0,3) for dy in (-3,0,3)):
+            cursor_candidates.append(point)
     # Reuse the native recognizer's zoom-bar asset to detect maps without a visible player.
     template=cv2.imread(str(ROOT/'upstream-genshin-overlay/zoombar_template.png'),0)
     score=0.0
@@ -335,8 +421,216 @@ def big_map_marker(frame):
     edges=cv2.Canny(cv2.cvtColor(rgb,cv2.COLOR_RGB2GRAY)[180:540,:min(110,rgb.shape[1])],25,70)
     lines=cv2.HoughLinesP(edges,1,np.pi/180,40,minLineLength=90,maxLineGap=8)
     track=lines is not None and any(20<=int(a)<=100 and abs(int(a)-int(c))<=1 and abs(int(b)-int(d))>=90 for a,b,c,d in lines[:,0])
-    return {'is_map':score>=.65 or bool(track),'arrow':candidates[0] if len(candidates)==1 else None,
-            'arrow_candidates':len(candidates),'zoom_bar_score':score}
+    anchors=cursor_candidates or candidates
+    if track and score<.65 and not cursor_candidates:
+        # A straight edge in gameplay can look like the zoom track. Require
+        # a circular minimap rim with the cyan arrow in its center to veto it.
+        if any(minimap_box(frame,ui,require_circle=True) is not None for ui in ('pc','controller')):
+            return {'is_map':False,'arrow':None,'arrow_candidates':0,'zoom_bar_score':score}
+    return {'is_map':score>=.65 or bool(track) or bool(cursor_candidates),
+            'arrow':anchors[0] if len(anchors)==1 else None,
+            'arrow_candidates':len(anchors),'zoom_bar_score':score}
+
+
+@lru_cache(maxsize=2)
+def overlay_templates(minimap):
+    # These sizes are measured after normalizing the frame height, so both
+    # window resolution and changes in the game's map zoom are supported.
+    sizes=range(10,37) if minimap else range(8,29)
+    if not MAP_OVERLAY_TEMPLATES.is_file():return ()
+    templates=[]
+    with np.load(MAP_OVERLAY_TEMPLATES,allow_pickle=False) as atlas:
+        for name in atlas.files:
+            if name.startswith('attach_'):continue
+            image=atlas[name]
+            height,width=image.shape[:2]
+            # A body with a printed attachment can exceed the normal pin's box.
+            lengths=range(sizes.start,sizes.stop+(12 if minimap else 9)) if '__' in name else sizes
+            for size in lengths:
+                scaled=cv2.resize(image,(max(3,round(size*width/max(width,height))),
+                                      max(3,round(size*height/max(width,height)))),interpolation=cv2.INTER_AREA)
+                color,alpha=scaled[:,:,:3],scaled[:,:,3]
+                opaque=alpha>=180
+                if np.count_nonzero(opaque)<14:continue
+                weight=alpha.astype(np.float32)/255
+                gray=cv2.cvtColor(color,cv2.COLOR_RGB2GRAY)
+                appearance=np.uint8(gray*weight+104*(1-weight))
+                if np.std(appearance)>=14:
+                    support=np.uint8(opaque) if np.std(gray[opaque])>=14 else None
+                    templates.append((name,gray if support is not None else appearance,support,
+                                      opaque,color[opaque].astype(np.float32),np.uint8(alpha>=32)*255))
+    return tuple(templates)
+
+
+@lru_cache(maxsize=1)
+def overlay_attachments():
+    if not MAP_OVERLAY_TEMPLATES.is_file():return ()
+    shapes=[]
+    with np.load(MAP_OVERLAY_TEMPLATES,allow_pickle=False) as atlas:
+        for name in ('attach_upper','attach_lower','attach_layer_dark','attach_layer_blue'):
+            if name not in atlas:continue
+            image=atlas[name]
+            h,w=image.shape[:2]
+            arrow=name in ('attach_upper','attach_lower')
+            for size in range(4,29):
+                glyph=cv2.resize(image,(max(3,round(size*w/max(w,h))),max(3,round(size*h/max(w,h)))),interpolation=cv2.INTER_AREA)
+                color,alpha=glyph[:,:,:3],glyph[:,:,3]
+                painted=alpha>=128
+                if np.count_nonzero(painted)<7:continue
+                pattern=np.uint8(painted)*255 if arrow else cv2.cvtColor(color,cv2.COLOR_RGB2GRAY)
+                if np.std(pattern if arrow else pattern[painted])<15:continue
+                shapes.append((name,size,pattern,painted,color[painted].astype(np.float32),np.uint8(alpha>=48)*255))
+    return tuple(shapes)
+
+
+def mark_attached_overlays(work,gray,white,mask,x,y,w,h):
+    """Find attached glyphs only inside the expected offsets of a matched body."""
+    span=max(w,h)
+    offsets={
+        'attach_upper':(x+w*.31,y-span*.40,x+w*.69,y-span*.04),
+        'attach_lower':(x+w*.31,y+h+span*.04,x+w*.69,y+h+span*.40),
+        'attach_layer':(x+w*.76,y+h*.55,x+w*1.30,y+h*1.20),
+    }
+    best={}
+    for name,size,pattern,painted,colors,shape in overlay_attachments():
+        if not span*.32<=size<=span*.85:continue
+        family='attach_layer' if name.startswith('attach_layer') else name
+        arrow=family!='attach_layer'
+        px,py,qx,qy=offsets[family]
+        th,tw=pattern.shape
+        left=max(0,math.ceil(px-tw/2));right=min(work.shape[1]-tw,math.floor(qx-tw/2))
+        top=max(0,math.ceil(py-th/2));bottom=min(work.shape[0]-th,math.floor(qy-th/2))
+        if top>bottom or left>right:continue
+        region=(white if arrow else gray)[top:bottom+th,left:right+tw]
+        scores=cv2.matchTemplate(region,pattern,cv2.TM_CCOEFF_NORMED,mask=None if arrow else np.uint8(painted))
+        scores[~np.isfinite(scores)]=-1
+        threshold=max(.80 if arrow else .84,best.get(family,(-1,))[0])
+        for dy,dx in zip(*np.where(scores>threshold)):
+            score=float(scores[dy,dx]);cx,cy=left+int(dx),top+int(dy)
+            if score<=best.get(family,(-1,))[0]:continue
+            if not arrow and np.mean(np.abs(work[cy:cy+th,cx:cx+tw][painted]-colors))>25:continue
+            best[family]=(score,cx,cy,shape)
+    for _,cx,cy,shape in best.values():
+        th,tw=shape.shape
+        mask[cy:cy+th,cx:cx+tw] |= shape
+    return [name.removeprefix('attach_') for name in best]
+
+
+def overlay_ring_mask(image):
+    hsv=cv2.cvtColor(image,cv2.COLOR_RGB2HSV)
+    mask=np.zeros(hsv.shape[:2],np.uint8)
+    colors={'yellow':((15,120,150),(38,255,255)), 'blue':((91,100,140),(119,255,255))}
+    circles=[]
+    height,width=mask.shape
+    angles=np.arange(72)*2*np.pi/72
+    offsets=np.array([-8,-6,-4,-2,-1,0,1,2,4,6,8])
+    red,green,blue=cv2.split(image.astype(np.float32))
+    signals={'yellow':np.minimum(red,green*1.25)-blue,'blue':blue-red+.15*(green-red)}
+    cosines=np.cos(angles[:,None]);sines=np.sin(angles[:,None])
+    for name,(lower,upper) in colors.items():
+        chroma=cv2.inRange(hsv,lower,upper)
+        edges=cv2.morphologyEx(chroma,cv2.MORPH_GRADIENT,np.ones((3,3),np.uint8))
+        if cv2.countNonZero(edges)<65:continue
+        signal=signals[name]
+        found=[]
+        for channel,votes in ((chroma,18),(np.uint8(np.clip(signal,0,255)),32)):
+            candidates=cv2.HoughCircles(channel,cv2.HOUGH_GRADIENT,1.25,35,param1=90,param2=votes,
+                                        minRadius=15,maxRadius=int(min(height,width)*1.25))
+            if candidates is not None:found.extend(candidates[0][:40])
+        expanded=cv2.dilate(edges,np.ones((5,5),np.uint8))
+        accepted=[]
+        for x,y,radius in found:
+            dx=cosines*(radius+offsets)
+            dy=sines*(radius+offsets)
+            xx,yy=np.int32(np.rint(x+dx)),np.int32(np.rint(y+dy))
+            inside=(xx>=0)&(xx<width)&(yy>=0)&(yy<height)
+            visible=inside.all(axis=1)
+            if np.count_nonzero(visible)<24:continue
+            rows,cols=yy[visible],xx[visible]
+            values=signal[rows,cols]
+            center=values[:,3:8]
+            peak=np.argmax(center,axis=1)+3
+            inner,outer=values[:,:3].mean(axis=1),values[:,8:].mean(axis=1)
+            on_color=chroma[rows,cols][np.arange(len(peak)),peak]>0
+            ridge=(center.max(axis=1)-np.maximum(inner,outer)>=14)&on_color
+            edge=(edges[rows,cols][:,3:8]>0).any(axis=1)
+            # The two-sided ridge accepts dashes. A continuous blue tint may instead
+            # have a one-sided step at its perimeter, especially over the sea.
+            solid_blue=name=='blue' and edge.mean()>=.79 and np.mean(inner-outer>=8)>=.52
+            if ridge.mean()<.46 and not solid_blue:continue
+            if any(math.hypot(x-cx,y-cy)<8 and abs(radius-cr)<8 for cx,cy,cr in accepted):continue
+            accepted.append((x,y,radius))
+            outline=np.zeros_like(mask)
+            cv2.circle(outline,(round(x),round(y)),round(radius),255,7)
+            mask |= cv2.bitwise_and(outline,expanded)
+            circles.append(name)
+    return mask,circles
+
+
+def normalize_map_overlays(rgb,minimap):
+    """Remove matched glyphs and range outlines from a temporary recognition image."""
+    height,width=rgb.shape[:2]
+    if min(height,width)<32:return rgb,{}
+    target_height=208 if minimap else 400
+    work=cv2.resize(rgb,(round(width*target_height/height),target_height),interpolation=cv2.INTER_AREA)
+    gray=cv2.cvtColor(work,cv2.COLOR_RGB2GRAY)
+    mask,ranges=overlay_ring_mask(work)
+    hits=[]
+    for name,template,support,opaque,colors,shape in overlay_templates(minimap):
+        h,w=template.shape
+        if h>=gray.shape[0] or w>=gray.shape[1]:continue
+        # Very small glyphs provide fewer independent pixels and are easier
+        # to confuse with terrain after checking several zoom levels.
+        min_score,color_error=(.93,22) if min(h,w)<12 else (.88,28)
+        cyan_meeting=name.startswith('InGame_Meeting_Point_Cyan') and '__' not in name and min(h,w)>=12
+        if cyan_meeting:min_score,color_error=.85,18
+        scores=cv2.matchTemplate(gray,template,cv2.TM_CCOEFF_NORMED,mask=support)
+        scores[~np.isfinite(scores)]=-1
+        peaks=(scores>=min_score)&(scores==cv2.dilate(scores,np.ones((3,3),np.uint8)))
+        yy,xx=np.where(peaks)
+        ranked=sorted(zip(yy,xx),key=lambda p:float(scores[p]),reverse=True)[:20]
+        for y,x in ranked:
+            patch=work[y:y+h,x:x+w][opaque].astype(np.float32)
+            if cyan_meeting:
+                # The fill is visible in both map states even when compression
+                # reduces how closely their inner spiral matches.
+                if np.mean((patch[:,2]-patch[:,0]>34)&(patch[:,1]-patch[:,0]>12))<.85:continue
+            error=float(np.mean(np.abs(patch-colors)))
+            if error<=color_error:
+                # Rank overlapping matches with both shape and color evidence.
+                # A bare pin can correlate well with the shared body alone.
+                hits.append((float(scores[y,x])-error/255,int(x),int(y),name,shape))
+    selected=[]
+    markers=[]
+    variants=[]
+    white=np.uint8((work.min(axis=2)>=174)&(work.max(axis=2)-work.min(axis=2)<45))*255
+    for score,x,y,name,shape in sorted(hits,key=lambda hit:hit[0],reverse=True):
+        h,w=shape.shape
+        center=(x+w/2,y+h/2)
+        if any(abs(center[0]-cx)<max(w,sw)*.42 and abs(center[1]-cy)<max(h,sh)*.42
+               for cx,cy,sw,sh in selected):continue
+        selected.append((*center,w,h))
+        body,separator,variant=name.partition('__')
+        markers.append(body)
+        mask[y:y+h,x:x+w] |= shape
+        attachments=variant.split('_') if separator else mark_attached_overlays(work,gray,white,mask,x,y,w,h)
+        if attachments:variants.append({'body':body,'attachments':attachments})
+    usable_pixels=mask.size
+    if minimap:
+        # The native matcher already ignores the HUD outside its terrain ring.
+        usable=np.zeros_like(mask)
+        middle=(mask.shape[1]//2,mask.shape[0]//2)
+        cv2.circle(usable,middle,round(mask.shape[0]*.415),255,cv2.FILLED)
+        cv2.circle(usable,middle,round(mask.shape[0]*.14),0,cv2.FILLED)
+        mask &= usable
+        usable_pixels=cv2.countNonZero(usable)
+    mask=cv2.dilate(mask,np.ones((3,3),np.uint8))
+    if minimap:mask &= usable
+    masked=cv2.countNonZero(mask)
+    if not masked or masked>usable_pixels*(.32 if minimap else .10):return rgb,{}
+    mask=cv2.resize(mask,(width,height),interpolation=cv2.INTER_NEAREST)
+    cleaned=cv2.inpaint(rgb,mask,3,cv2.INPAINT_TELEA)
+    return cleaned,{'markers':markers,'ranges':ranges,'marker_variants':variants,'masked_pixels':int(cv2.countNonZero(mask))}
 
 
 def recognize_big_map(input_path,marker,dark_factor,notify=lambda text:None):
@@ -349,9 +643,19 @@ def recognize_big_map(input_path,marker,dark_factor,notify=lambda text:None):
     x,y=point;radius=max(20,round(rgb.shape[0]*.1))
     gray=cv2.cvtColor(rgb,cv2.COLOR_RGB2GRAY)
     local=gray[max(0,int(y)-radius):min(gray.shape[0],int(y)+radius),max(0,int(x)-radius):min(gray.shape[1],int(x)+radius)]
-    cutoff=float(np.percentile(local,80))*.7
-    variants=[('active-layer',np.where((gray>=cutoff)[...,None],rgb,0).astype('uint8')),('full-map',rgb)]
-    for name,pixels in variants:
+    low,high=np.percentile(local,(15,85))
+    active=gray>=float(np.percentile(local,80))*.7 if high-low>=24 else None
+
+    def variants():
+        if active is not None:yield 'active-layer',np.where(active[...,None],rgb,0).astype('uint8')
+        yield 'full-map',rgb
+        cleaned,overlays=normalize_map_overlays(rgb,minimap=False)
+        if overlays:
+            result['map_overlays']=overlays
+            if active is not None:yield 'overlay-active-layer',np.where(active[...,None],cleaned,0).astype('uint8')
+            yield 'overlay-full-map',cleaned
+
+    for name,pixels in variants():
         notify('큰 지도 · 플레이어 화살표 위치 검색 · '+name)
         prepared=input_path.with_name('big-map-match.png')
         Image.fromarray(pixels).save(prepared,compress_level=1)
@@ -382,19 +686,38 @@ def recognize_layouts(file,input_path,dark_factor,notify=lambda text:None,input_
     if marker['is_map']:return recognize_big_map(input_path,marker,dark_factor,notify)
     area=previous_area(file)
     attempts=[]
+    overlay_inputs={}
     for number,(ui,factor) in enumerate([('pc',1.0),('controller',1.0),('pc',dark_factor),('controller',dark_factor)],1):
         if number>1:
             with input_lock if input_lock is not None else nullcontext():
                 recognition_input(file,input_path,ui)
         notify(f'{number}/4 · '+('키보드 UI' if ui=='pc' else '패드 UI')+f' · 밝기 {factor*100:g}%')
-        # The native call already searches the hinted area then falls back globally.
         result=recognize_brightness(input_path,dark_factor,area=area,single_factor=factor)
         attempts.extend(dict(a,ui=ui,attempt_number=number) for a in result['recognition_attempts'])
         if result['status']=='located':
-            result.update(recognition_attempts=attempts,recognition_ui_used=ui)
+            result.update(recognition_attempts=attempts,recognition_ui_used=ui,recognition_mode='minimap',map_marker=marker)
             return result
-    result['recognition_attempts']=attempts
-    result['error']='위치 인식 4회 실패 — 키보드·패드 및 원본·어두운 밝기 시도 기록과 캡처를 보관했습니다.'
+        if not input_path.is_file():continue
+        if ui not in overlay_inputs:
+            with Image.open(input_path) as source:frame=np.array(source.convert('RGB'))
+            height=frame.shape[0]
+            left,top,side=(math.floor(value*height/1080+.5) for value in (64,21,208))
+            mini=frame[top:top+side,left:left+side]
+            cleaned,overlays=normalize_map_overlays(mini,minimap=True)
+            prepared=input_path.with_name('minimap-'+ui+'-overlays.png') if overlays else None
+            if prepared is not None:
+                frame[top:top+side,left:left+side]=cleaned
+                Image.fromarray(frame).save(prepared,compress_level=1)
+            overlay_inputs[ui]=(prepared,overlays)
+        prepared,overlays=overlay_inputs[ui]
+        if prepared is None:continue
+        result=recognize_brightness(prepared,dark_factor,area=area,single_factor=factor)
+        attempts.extend(dict(a,ui=ui,attempt_number=number,overlays=overlays) for a in result['recognition_attempts'])
+        if result['status']=='located':
+            result.update(recognition_attempts=attempts,recognition_ui_used=ui,recognition_mode='minimap',map_marker=marker)
+            return result
+    result.update(recognition_attempts=attempts,recognition_mode='minimap',map_marker=marker)
+    result['error']='위치 인식 실패 — 키보드·패드 및 밝기별 시도 기록과 캡처를 보관했습니다.'
     return result
 
 
@@ -464,6 +787,8 @@ def archive_capture(file):
             stored_size=list(region.size)
         else:
             box = (0,0,min(width,round(height*384/1080)),min(height,round(height*300/1080)))
+            if metadata.get('capture_info', {}).get('target') == 'window-client':
+                box = (0, 0, min(width, round(height*480/720)), min(height, round(height*216/720)))
             region = source.crop(box)
             stored_size=[width,height]
         small = source.copy()
@@ -521,6 +846,37 @@ def maintain_storage(directory=CAPTURES, now=None, limit=RAW_LIMIT):
     return {'archived':converted,'raw_bytes':total,'errors':errors,'over_limit':total>limit}
 
 
+def minimap_box(frame, ui_mode, *, require_circle=False):
+    # Work at a fixed height so circle and player-arrow sizes are comparable.
+    ratio = frame.height / 720
+    pad = ui_mode == 'controller'
+    default = (123, 51, 291, 219) if pad else (64, 21, 272, 229)
+    fallback = tuple(round(v * frame.height / 1080) for v in default)
+    region = frame.crop((0, 0, min(frame.width, round(480 * ratio)), min(frame.height, round(216 * ratio))))
+    if region.width < 32 or region.height < 32:
+        return None if require_circle else fallback
+    rgb = cv2.resize(np.asarray(region.convert('RGB')), (round(region.width / ratio), 216))
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    radius = 56 if pad else 69.33
+    circles = cv2.HoughCircles(gray, cv2.HOUGH_GRADIENT, 1, 14, param1=100, param2=32,
+                               minRadius=round(radius*.88), maxRadius=round(radius*1.17))
+    candidates = []
+    for x, y, r in (() if circles is None else circles[0]):
+        cx, cy = round(float(x)), round(float(y))
+        if min(x-r, y-r) < 0 or x+r >= rgb.shape[1] or y+r >= rgb.shape[0]:
+            continue
+        red, green, blue = cv2.split(rgb[cy-5:cy+6, cx-5:cx+6])
+        if np.count_nonzero((red < .4*np.minimum(green,blue)) & (green > 110) & (blue > 110)) < 10:
+            continue
+        half = radius if abs(r-radius) < 4 else float(r) * (radius/(radius+2))
+        candidates.append(tuple(round(v*ratio) for v in (x-half,y-half,x+half,y+half)))
+    if len(candidates) != 1:
+        return None if require_circle else fallback
+    if max(abs(a-b) for a,b in zip(candidates[0],fallback)) <= 4*ratio:
+        return fallback
+    return candidates[0]
+
+
 def recognition_input(file, destination, ui_mode='pc'):
     if file.exists():
         shutil.copyfile(file,destination)
@@ -540,19 +896,26 @@ def recognition_input(file, destination, ui_mode='pc'):
             frame=Image.new('RGB',(width,height))
             frame.paste(region,tuple(metadata['region_box'][:2]))
             frame.save(destination,format='PNG',compress_level=1)
-    if ui_mode=='controller':
-        with Image.open(destination) as original:
-            frame=original.convert('RGB')
-        scale=frame.height/1080
-        # Pad UI: centered near (207,135), diameter 168 at 1080p.
-        box=tuple(round(v*scale) for v in (123,51,291,219))
-        crop=frame.crop(box)
-        left,top,side=(math.floor(v*scale+.5) for v in (64,21,208))
-        output=Image.new('RGB',frame.size)
-        output.paste(crop.resize((side,side),Image.Resampling.LANCZOS),(left,top))
-        output.save(destination,format='PNG',compress_level=1)
-    elif ui_mode!='pc':
+    if ui_mode not in ('pc','controller'):
         raise ValueError('알 수 없는 UI 모드')
+    with Image.open(destination) as original:
+        frame = original.convert('RGB')
+    scale = frame.height / 1080
+    box = minimap_box(frame, ui_mode)
+    default_pc = tuple(round(v*scale) for v in (64,21,272,229))
+    if ui_mode == 'pc':
+        if box == default_pc:
+            return
+        marker = big_map_marker(frame)
+        # A window edge can resemble the zoom track beside a clearly located minimap.
+        if marker['is_map'] and (marker['arrow_candidates'] or marker['zoom_bar_score'] >= .65):
+            return
+    left, top, side = (math.floor(v*scale+.5) for v in (64,21,208))
+    if side < 1:
+        raise ValueError('미니맵을 읽기에는 화면이 너무 작습니다.')
+    output = Image.new('RGB',frame.size)
+    output.paste(frame.crop(box).resize((side,side),Image.Resampling.LANCZOS),(left,top))
+    output.save(destination,format='PNG',compress_level=1)
 
 
 class KeyEdges:
@@ -600,22 +963,6 @@ class Windows:
         self.u.GetClassNameW(hwnd, cls, len(cls))
         return hwnd if cls.value == 'UnityWndClass' and title.value in ('원신', 'Genshin Impact', '原神') else None
 
-    def monitor_rect(self, hwnd):
-        class Info(C.Structure):
-            _fields_ = [('cbSize', W.DWORD), ('monitor', W.RECT), ('work', W.RECT), ('flags', W.DWORD)]
-        info = Info()
-        info.cbSize = C.sizeof(info)
-        if not self.u.GetMonitorInfoW(self.u.MonitorFromWindow(hwnd, 2), C.byref(info)):
-            raise C.WinError(C.get_last_error())
-        r = info.monitor
-        client, point = W.RECT(), W.POINT()
-        self.u.GetClientRect(hwnd, C.byref(client))
-        self.u.ClientToScreen(hwnd, C.byref(point))
-        # The recognizer's minimap coordinates assume a full-screen game frame.
-        if abs(point.x-r.left)>2 or abs(point.y-r.top)>2 or abs(client.right-(r.right-r.left))>2 or abs(client.bottom-(r.bottom-r.top))>2:
-            raise RuntimeError('원신을 전체화면/테두리 없는 전체화면으로 전환하세요.')
-        return r.left, r.top, r.right, r.bottom
-
     def hook(self, emit, stop, ready, notify, get_bindings=lambda:KINDS):
         # Read only these three key states; do not intercept game input.
         edges = KeyEdges()
@@ -640,13 +987,42 @@ class Windows:
             stop.wait(.01)
 
 
+def update_map_data(notify):
+    """Stage and validate before swapping; recognition uses this same worker."""
+    folder=EXE.parent/'map_data'
+    backup=EXE.parent/'map_data.previous'
+    # Recover a shutdown between the two directory renames.
+    if backup.exists() and not folder.exists():
+        backup.rename(folder)
+    with tempfile.TemporaryDirectory(prefix='map-update-',dir=EXE.parent) as temp:
+        stage=Path(temp)/'map_data'
+        notify(('map_progress','지도 파일 준비 중…'))
+        shutil.copytree(folder,stage)
+        with subprocess.Popen([str(EXE),'--update-map',str(stage)],cwd=ROOT,
+                stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,
+                encoding='utf8',errors='replace',creationflags=subprocess.CREATE_NO_WINDOW) as process:
+            for line in process.stdout:
+                notify(('map_progress','지도 업데이트: '+line.strip()))
+            if process.wait()!=0:
+                raise RuntimeError('지도 다운로드·검증 실패. 기존 지도를 유지합니다.')
+        if not (stage/'manifest.tsv').is_file() or not (stage/'index.bin').is_file():
+            raise RuntimeError('새 지도 검증 파일이 없습니다. 기존 지도를 유지합니다.')
+        if backup.exists():shutil.rmtree(backup)
+        folder.rename(backup)
+        try:stage.rename(folder)
+        except BaseException:
+            backup.rename(folder)
+            raise
+        shutil.rmtree(backup)
+
+
 class App:
     def __init__(self):
         self.win = Windows()
         CAPTURES.mkdir(exist_ok=True)
         (ROOT/'inspection').mkdir(exist_ok=True)
         self.ui = tk.Tk()
-        self.ui.title('원신 수집품 캡처')
+        self.ui.title(f'원신 수집품 캡처 · v{APP_VERSION}')
         self.ui.geometry('980x650')
         self.messages, self.capture_jobs, self.recognize_jobs = queue.Queue(), queue.Queue(), queue.Queue()
         self.stop = threading.Event()
@@ -657,6 +1033,10 @@ class App:
         self.worker_closed=threading.Event()
         self.shutdown_sent=False
         self.processing=None
+        self.map_update_pending=False
+        map_folder=EXE.parent/'map_data'
+        map_backup=EXE.parent/'map_data.previous'
+        if map_backup.exists() and not map_folder.exists():map_backup.rename(map_folder)
         self.settings=json.loads(SETTINGS.read_text(encoding='utf8')) if SETTINGS.exists() else {
             'max_distance':20.0,'bindings':{'oculus':'0','chest':'-','mora':'='}}
         self.login_ready=threading.Event()
@@ -698,6 +1078,9 @@ class App:
         ttk.Button(row, text='캡처 폴더', command=lambda: os.startfile(CAPTURES)).pack(side='left',padx=5)
         ttk.Button(row,text='설정',command=self.binding_menu).pack(side='left',padx=5)
         ttk.Button(row,text='지도 열기',command=lambda:self.recognize_jobs.put('login')).pack(side='left',padx=5)
+        self.map_update_button=ttk.Button(row,text='지도 업데이트',command=self.request_map_update)
+        self.map_update_button.pack(side='left',padx=5)
+        ttk.Button(row,text='패치노트',command=self.show_patch_notes).pack(side='left',padx=5)
         queue_frame=ttk.LabelFrame(self.ui,text='미인식·미등록 큐 — 재시도: 원본 UI 우선, 실패 시 패드 UI')
         queue_frame.pack(fill='both',expand=True,padx=10,pady=10)
         self.queue_view=tk.StringVar(value='대기')
@@ -815,6 +1198,14 @@ class App:
                         with self.storage_lock:
                             delete_capture_images(file[1])
                         self.messages.put(('refresh',''))
+                    elif file=='update_map':
+                        try:
+                            update_map_data(self.messages.put)
+                            session.catalogs.clear()
+                            loop.run_until_complete(session.points(2))
+                            self.messages.put(('map_done','지도 업데이트 완료 — 위치 인식 지도와 수집품 목록을 갱신했습니다.'))
+                        except Exception as exc:
+                            self.messages.put(('map_done','지도 업데이트 실패: '+str(exc)))
                     elif file=='login':
                         if not self.login_ready.is_set():
                             self.messages.put(('setup_pending','첫 실행: 공식 지도에 로그인해 주세요. 확인되면 캡처 키가 활성화됩니다.'))
@@ -843,6 +1234,16 @@ class App:
             finally:
                 loop.close()
                 self.worker_closed.set()
+
+    def show_patch_notes(self):
+        messagebox.showinfo(f'패치노트 · v{APP_VERSION}',PATCH_NOTES,parent=self.ui)
+
+    def request_map_update(self):
+        if self.map_update_pending or self.closing:return
+        self.map_update_pending=True
+        self.map_update_button.configure(state='disabled')
+        self.status.set('지도 업데이트 대기 중 — 캡처는 저장되며 업데이트 후 인식합니다.')
+        self.recognize_jobs.put('update_map')
 
     def read_event(self,file):
         with self.storage_lock:
@@ -906,7 +1307,20 @@ class App:
             if state['status']=='marked':
                 target=state['target']
                 plane='지하' if target['underground'] else '지상'
-                self.messages.put(('registered',f'{KIND_NAMES.get(record["kind"],record["kind"])} · {plane} · 거리 약 {target["distance"]:.1f}m · 핀 {target["id"]}'))
+                preview=None
+                try:
+                    preview=await asyncio.to_thread(marked_map_preview,target,record['location'])
+                except Exception:
+                    pass
+                place='공식 지도'
+                try:
+                    place=await asyncio.wait_for(asyncio.to_thread(collectible_place,target),timeout=2)
+                except Exception:
+                    pass
+                text=f'{KIND_NAMES.get(record["kind"],record["kind"])} · 약 {target["distance"]:.1f}m\n{place} · {plane}'
+                if preview is not None and target['underground'] and not preview.info.get('underground_layer'):
+                    text+='\n지상 지도 기준 위치'
+                self.messages.put(('registered',{'text':text,'preview':preview}))
             else:
                 self.messages.put(('error','미등록: '+state.get('reason','저장 확인 실패')))
         self.cleanup()
@@ -1170,6 +1584,15 @@ class App:
     def poll(self):
         while not self.messages.empty():
             kind,text=self.messages.get()
+            preview=None
+            if kind=='registered' and isinstance(text,dict):
+                preview=text.get('preview')
+                text=text['text']
+            if kind in ('map_progress','map_done'):
+                self.status.set(text)
+                if kind=='map_done':
+                    self.map_update_pending=False
+                    self.map_update_button.configure(state='normal')
             if kind=='setup_complete':
                 self.settings['onboarding_complete']=True
                 atomic_json(SETTINGS,self.settings)
@@ -1185,7 +1608,7 @@ class App:
                 continue
             payload=notification(kind,text)
             if payload:
-                self.toast.show(payload,self.settings['notification_hold'],self.settings['notification_fade'])
+                self.toast.show(payload,self.settings['notification_hold'],self.settings['notification_fade'],preview=preview)
             clip=select_sound(self.sound_bank,self.settings,kind) if kind!='error' or text.startswith('미등록') else None
             if clip:self.play_clip(clip)
             if payload or self.status.get()=='시작 중…':
@@ -1251,6 +1674,15 @@ def distribution_self_test():
 if __name__=='__main__':
     if '--self-test' in sys.argv:sys.exit(distribution_self_test())
     try:
+        if '--launch' in sys.argv and not C.windll.shell32.IsUserAnAdmin():
+            launch = C.windll.shell32.ShellExecuteW
+            launch.argtypes = [W.HWND, W.LPCWSTR, W.LPCWSTR, W.LPCWSTR, W.LPCWSTR, C.c_int]
+            launch.restype = C.c_ssize_t
+            result = launch(None, 'runas', sys.executable,
+                            subprocess.list2cmdline(['-I', str(ROOT/'capture_app.py')]), str(ROOT), 1)
+            if result <= 32:
+                raise RuntimeError('관리자 권한 실행이 취소되었거나 실패했습니다. 시작 파일을 다시 실행하세요.')
+            sys.exit(0)
         App().run()
     except Exception as exc:
         messagebox.showerror('원신 수집품 캡처',str(exc))

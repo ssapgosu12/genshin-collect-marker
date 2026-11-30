@@ -11,6 +11,7 @@ import os
 import math
 import time
 import sys
+from functools import lru_cache
 from urllib.request import Request, urlopen
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,14 +40,37 @@ def collectible_kind(name, category=None, label_id=None):
     return None
 
 
-def catalog_get(map_id,route):
+def catalog_get(map_id,route,lang='en-us'):
     base='https://sg-public-api-static.hoyolab.com/common/map_user/ys_obc'
-    url=base+route+f'&map_id={map_id}&app_sn=ys_obc&lang=en-us'
+    url=base+route+f'&map_id={map_id}&app_sn=ys_obc&lang={lang}'
     with urlopen(Request(url,headers={'Origin':'https://act.hoyolab.com','Referer':'https://act.hoyolab.com/'}),timeout=30) as response:
         body=json.load(response)
     if body.get('retcode')!=0:
         raise RuntimeError('공식 수집품 목록 조회 실패')
     return body['data']
+
+
+@lru_cache(maxsize=8)
+def map_place_labels(map_id):
+    rows=[]
+    def add(nodes):
+        for node in nodes:
+            if int(node.get('map_id',map_id))==map_id and node.get('name'):
+                bounds=[float(node[key]) for key in ('l_x','l_y','r_x','r_y')]
+                if all(math.isfinite(value) for value in bounds):rows.append((node['name'],bounds))
+            add(node.get('children') or [])
+    add(catalog_get(map_id,'/v1/map/map_anchor/list?',lang='ko-kr')['list'])
+    return rows
+
+
+def collectible_place(target):
+    x,y=float(target['x']),float(target['y'])
+    containing=[]
+    for name,(left,top,right,bottom) in map_place_labels(int(target['map'])):
+        left,right=sorted((left,right));top,bottom=sorted((top,bottom))
+        if left<=x<=right and top<=y<=bottom:
+            containing.append(((right-left)*(bottom-top),name))
+    return min(containing)[1]+' 인근' if containing else '공식 지도'
 
 
 def classified_labels(tree):

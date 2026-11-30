@@ -44,7 +44,9 @@ namespace MapLocator {
 
         // fast skips the full resolution pass, used while tracking.
         // searchNearLast retries around the last position when nothing else matched, which is slow.
-        Result Match(const cv::Mat& bgr, double cx, double cy, bool fast = false, bool searchNearLast = true);
+        // playerAnchor excludes the detected player indicator from terrain features.
+        Result Match(const cv::Mat& bgr, double cx, double cy, bool fast = false, bool searchNearLast = true,
+            bool playerAnchor = false);
 
         // With fast, Match tries the game 480 wide first and 960 only if that
         // isn't a strong match. Quicker when 480 is enough, slower when it isn't.
@@ -70,10 +72,10 @@ namespace MapLocator {
             uint64_t signature, const std::atomic<bool>* cancel, int maxThreads);
         bool ReadCache(const std::filesystem::path& cachePath, uint64_t signature);
         void WriteCache(const std::filesystem::path& cachePath, uint64_t signature);
-        Result MatchImpl(const cv::Mat& bgr, double cx, double cy, bool fast, bool searchNearLast);
+        Result MatchImpl(const cv::Mat& bgr, double cx, double cy, bool fast, bool searchNearLast, bool playerAnchor);
         void Knn(const cv::Mat& query, std::vector<std::vector<cv::DMatch>>& out) const;
         void TryMatch(const std::vector<cv::Point2f>& queryPoints, const std::vector<std::vector<cv::DMatch>>& knn,
-            const std::vector<int>* subset, Fit& surface, Fit& floor);
+            const std::vector<int>* subset, Fit& surface, Fit& floor, double minSpread);
 
         std::vector<Piece> m_pieces;
         std::vector<cv::Point2f> m_points;

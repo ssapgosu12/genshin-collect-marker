@@ -8,3 +8,11 @@ build/
 *.pdb
 *.obj
 sounds/.playback/
+
+*.exe
+*.pfx
+*.p12
+*.dpapi
+official-mark-state.json
+official-mark-result.json
+self-test.json

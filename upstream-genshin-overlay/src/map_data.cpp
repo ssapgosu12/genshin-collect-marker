@@ -498,14 +498,14 @@ namespace MapData {
 		}
 	}
 
-	bool ensure(const fs::path& folder, const Progress& progress, const std::atomic<bool>* cancel) {
+	bool ensure(const fs::path& folder, const Progress& progress, const std::atomic<bool>* cancel, bool requireOnline) {
 		fs::path manifestPath = folder / "manifest.tsv";
 
 		if (progress) progress("Checking map data", 0);
 		Plan plan;
 		if (!makePlan(plan)) {
 			std::cerr << "Couldn't reach HoYoLAB, using the map data already on disk" << std::endl;
-			return fs::exists(manifestPath);
+			return !requireOnline && fs::exists(manifestPath);
 		}
 
 		if (!fs::exists(manifestPath) || readText(manifestPath) != plan.manifest) {

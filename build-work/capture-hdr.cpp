@@ -1,5 +1,7 @@
 #include <windows.h>
 #include <d3d11.h>
+#include <dwmapi.h>
+#pragma comment(lib, "dwmapi.lib")
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <fstream>
@@ -39,7 +41,7 @@ static double sdrWhite(const wchar_t* deviceName) {
 }
 int wmain(int argc, wchar_t** argv) { try {
     if(argc!=2 && argc!=3) throw std::runtime_error("Usage: capture-hdr OUTPUT.dds|- [HWND]");
-    SetProcessDPIAware(); winrt::init_apartment(winrt::apartment_type::multi_threaded);
+    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); winrt::init_apartment(winrt::apartment_type::multi_threaded);
     HWND game=nullptr;
     if(argc==3) game=reinterpret_cast<HWND>(std::stoull(argv[2]));
     else { EnumWindows(findGame,reinterpret_cast<LPARAM>(&game)); std::cerr << "Waiting 10 seconds for PUBG foreground...\n"; Sleep(10000); }
@@ -72,8 +74,9 @@ int wmain(int argc, wchar_t** argv) { try {
     auto captureDevice=inspectable.as<wd3d::IDirect3DDevice>();
     auto interop=winrt::get_activation_factory<wgc::GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
     wgc::GraphicsCaptureItem item{nullptr};
-    check(interop->CreateForMonitor(monitor,winrt::guid_of<wgc::GraphicsCaptureItem>(),winrt::put_abi(item)));
-    auto pool=wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(captureDevice,winrt::Windows::Graphics::DirectX::DirectXPixelFormat::R16G16B16A16Float,2,item.Size());
+    check(interop->CreateForWindow(game,winrt::guid_of<wgc::GraphicsCaptureItem>(),winrt::put_abi(item)));
+    auto initialSize=item.Size();
+    auto pool=wgc::Direct3D11CaptureFramePool::CreateFreeThreaded(captureDevice,winrt::Windows::Graphics::DirectX::DirectXPixelFormat::R16G16B16A16Float,2,initialSize);
     auto session=pool.CreateCaptureSession(item);
     session.IsCursorCaptureEnabled(false);
     session.StartCapture();
@@ -85,9 +88,29 @@ int wmain(int argc, wchar_t** argv) { try {
     ComPtr<ID3D11Texture2D> frame; check(access->GetInterface(IID_PPV_ARGS(&frame)));
     D3D11_TEXTURE2D_DESC td; frame->GetDesc(&td);
     if(td.Format!=DXGI_FORMAT_R16G16B16A16_FLOAT) { throw std::runtime_error("Capture is not FP16; refusing SDR fallback"); }
+    auto size=captured.ContentSize();
+    if(size.Width!=initialSize.Width || size.Height!=initialSize.Height)
+        throw std::runtime_error("Window resized during capture; retry");
+    RECT client{}, extended{}, window{};
+    POINT origin{};
+    if(!GetClientRect(game,&client) || !ClientToScreen(game,&origin) || !GetWindowRect(game,&window))
+        throw std::runtime_error("Could not read game client bounds");
+    LONG x=0,y=0;
+    if(size.Width!=client.right || size.Height!=client.bottom) {
+        auto fits=[&](const RECT& r) {return r.right-r.left==size.Width && r.bottom-r.top==size.Height;};
+        if(SUCCEEDED(DwmGetWindowAttribute(game,DWMWA_EXTENDED_FRAME_BOUNDS,&extended,sizeof(extended))) && fits(extended))
+            window=extended;
+        else if(!fits(window)) throw std::runtime_error("Window frame geometry changed; retry");
+        x=origin.x-window.left; y=origin.y-window.top;
+    }
+    if(client.right<=0 || client.bottom<=0 || x<0 || y<0 || x+client.right>size.Width ||
+       y+client.bottom>size.Height || size.Width>static_cast<LONG>(td.Width) || size.Height>static_cast<LONG>(td.Height))
+        throw std::runtime_error("Invalid client capture bounds");
+    D3D11_BOX crop{UINT(x),UINT(y),0,UINT(x+client.right),UINT(y+client.bottom),1};
+    td.Width=client.right; td.Height=client.bottom;
     td.Usage=D3D11_USAGE_STAGING; td.BindFlags=0; td.CPUAccessFlags=D3D11_CPU_ACCESS_READ; td.MiscFlags=0;
     ComPtr<ID3D11Texture2D> staging; check(device->CreateTexture2D(&td,nullptr,&staging));
-    context->CopyResource(staging.Get(),frame.Get());
+    context->CopySubresourceRegion(staging.Get(),0,0,0,0,frame.Get(),0,&crop);
     D3D11_MAPPED_SUBRESOURCE mapped; check(context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped));
     // DDS DX10 header preserves the original little-endian RGBA half floats.
     uint32_t h[37]{}; h[0]=0x20534444; h[1]=124; h[2]=0x100F;
@@ -120,7 +143,7 @@ int wmain(int argc, wchar_t** argv) { try {
     for(UINT y=0;y<td.Height;++y) out.write(static_cast<char*>(mapped.pData)+y*mapped.RowPitch,td.Width*8);
     out.flush(); bool saved=out.good(); context->Unmap(staging.Get(),0); captured.Close(); session.Close(); pool.Close();
     if(!saved) throw std::runtime_error("DDS write failed");
-    std::cerr << "{\"width\":"<<td.Width<<",\"height\":"<<td.Height<<",\"dxgi_format\":"<<td.Format
+    std::cerr << "{\"target\":\"window-client\",\"width\":"<<td.Width<<",\"height\":"<<td.Height<<",\"dxgi_format\":"<<td.Format
       <<",\"output_color_space\":"<<od.ColorSpace<<",\"output_bits_per_color\":"<<od.BitsPerColor
       <<",\"max_luminance_nits\":"<<od.MaxLuminance<<",\"sdr_white_nits\":"<<whiteNits<<"}\n";
     return 0;

@@ -2,6 +2,16 @@
 
 Windows에서 원신 화면을 캡처하고 위치를 인식해 공식 티바트 지도에 가까운 미획득 수집품 하나를 표시하는 도구입니다. 게임 메모리를 읽지 않습니다.
 
+## v0.2.0-rc3
+
+- 등록 완료 알림에 공식 지도 미리보기, 마킹한 핀, 한국어 인근 지역명과 거리를 표시합니다.
+- 메인 창에서 버전과 패치노트를 확인할 수 있습니다.
+- 창 모드에서 원신 창 내부를 캡처하며, 지도 업데이트 버튼으로 공식 지도 데이터를 갱신합니다.
+- 큰 지도에서 화면 일부가 가려졌을 때 남은 지형으로 위치를 비교합니다. 원본 검색이 실패하면 지도 표식과 범위 테두리를 보정해 재시도합니다.
+- 지도 아이콘에 붙은 위·아래 화살표와 지하 표기를 본체의 변형으로 처리합니다.
+
+Windows 실행 파일 3개에 자체 발급 인증서로 SHA-256 서명을 적용했습니다. Windows 기본 신뢰 정책에서는 인증서가 미신뢰로 표시될 수 있습니다. 이 서명으로 다른 PC의 Defender 격리 해소가 검증되지는 않았습니다.
+
 ## 설치와 첫 실행
 
 1. [Releases](https://github.com/ssapgosu12/genshin-collect-marker/releases)에서 Windows ZIP을 받아 폴더 전체를 압축 해제합니다.
@@ -49,7 +59,9 @@ python -m venv .venv
 1. `upstream-genshin-overlay/README.md`의 빌드 안내에 따라 vcpkg 의존성과 Release x64 인식기를 빌드합니다. 동봉한 소스는 기반 저장소의 수정본이며 빌드에는 해당 프로젝트의 vcpkg 구성이 필요합니다.
 2. x64 Native Tools 명령 프롬프트에서 `cl /nologo /EHsc /std:c++17 build-work/capture-hdr.cpp /Fe:build-work/capture-hdr.exe /link d3d11.lib dxgi.lib user32.lib windowsapp.lib`로 HDR 캡처를 빌드합니다. SDK의 cppwinrt include 경로가 INCLUDE에 있어야 합니다.
 3. `upstream-genshin-overlay/build/Release/map_data`가 없으면 `genshin-overlay.exe --make-index <map_data 폴더>`로 지도 데이터를 준비합니다. 공식 데이터 다운로드에 인터넷이 필요합니다.
-4. `powershell -File build_release.ps1`로 실행파일과 필요한 자산만 패키징합니다. 이 과정에 개인 프로필·캡처·설정은 포함하지 않습니다.
+4. `powershell -File build_release.ps1`로 기존 PyInstaller 배포본을 빌드합니다. 선택적으로 `-CertificateThumbprint`를 지정하면 자체 제작 실행파일에 서명합니다.
+
+`-Portable`은 공식 Python 실행기와 소스를 동봉하는 실험용 빌드입니다. 이 후보는 한글 경로에서 브라우저 자체검사에 실패했으며 Defender 격리 개선 여부도 미검증입니다. 정식 배포에 사용하지 마세요.
 
 ## 라이선스와 출처
 
