@@ -25,19 +25,43 @@ API = "https://sg-public-api.hoyolab.com/common/map_user/ys_obc/v1/map/point/"
 MAP = "https://act.hoyolab.com/ys/app/interactive-map/index.html?lang=ko-kr"
 # Official regional investigation containers, not generic Mora investigation pins.
 MORA_LABEL_IDS = frozenset((129,359,366,596,329,723,819,838))
+OCULUS_ELEMENTS = {5:'바람',6:'바위',194:'번개',403:'풀',508:'물',626:'불',694:'달',833:'얼음'}
+OTHER_LABEL_IDS = frozenset((85,111,112,356))
 
 
 def collectible_kind(name, category=None, label_id=None):
     name = ' '.join(name.lower().split())
     if label_id in MORA_LABEL_IDS or 'mora chest' in name or ('모라' in name and '상자' in name):
         return 'mora'
-    if name.endswith('oculus'):
+    if label_id in OCULUS_ELEMENTS or name.endswith('oculus') or '신의 눈동자' in name:
         return 'oculus'
     if category in (13,186):
         return 'chest'
-    if 'chest' in name:
+    if 'chest' in name.split():
         return 'chest'
+    if category==4 or label_id in OTHER_LABEL_IDS:
+        return 'mora'
     return None
+
+
+def collectible_name(target):
+    kind=target.get('kind')
+    label=int(target.get('label_id') or 0)
+    name=' '.join(target.get('label_name','').split())
+    if kind=='oculus':
+        element=OCULUS_ELEMENTS.get(label)
+        if not element and '신의 눈동자' in name:
+            element=name.split('신의 눈동자')[0].strip()
+        return f'신의 눈({element})' if element else '신의 눈'
+    if kind=='chest':
+        detail={17:'평범',44:'정교',45:'진귀',46:'화려',269:'신묘',
+                18:'선령',205:'번개 선령',148:'따뜻한 선령'}.get(label,name)
+        return f'상자({detail})' if detail else '상자'
+    if kind=='mora':
+        detail='모라상자' if label in MORA_LABEL_IDS or '모라' in name and '상자' in name else name
+        detail={85:'전망 포인트',111:'서적',112:'레시피',356:'음반'}.get(label,detail)
+        return f'기타({detail})' if detail else '기타'
+    return '수집품'
 
 
 def catalog_get(map_id,route,lang='en-us'):
@@ -73,7 +97,7 @@ def collectible_place(target):
     return min(containing)[1]+' 인근' if containing else '공식 지도'
 
 
-def classified_labels(tree):
+def classified_labels(tree,label_names=None):
     labels={}
     categories=set()
     def walk(node, category):
@@ -86,6 +110,7 @@ def classified_labels(tree):
             if kind:
                 labels[int(node['id'])]=kind
                 categories.add(category)
+                if label_names is not None:label_names[int(node['id'])]=node.get('name','')
     for node in tree:
         walk(node,int(node['id']))
     if not labels:
@@ -94,7 +119,8 @@ def classified_labels(tree):
 
 
 def fetch_catalog(map_id):
-    labels,categories=classified_labels(catalog_get(map_id,'/v2/map/label/tree?')['tree'])
+    names={}
+    labels,categories=classified_labels(catalog_get(map_id,'/v2/map/label/tree?',lang='ko-kr')['tree'],names)
     points={}
     for category in sorted(categories):
         data=catalog_get(map_id,'/v3/map/point/list?label_ids='+str(category))
@@ -106,12 +132,12 @@ def fetch_catalog(map_id):
             x,y=float(point['x_pos']),float(point['y_pos'])
             if not math.isfinite(x) or not math.isfinite(y):
                 continue
-            points[int(point['id'])]={'id':int(point['id']),'label_id':label,'kind':labels[label],
+            points[int(point['id'])]={'id':int(point['id']),'label_id':label,'label_name':names[label],'kind':labels[label],
                 'map':map_id,'x':x,'y':y,'underground':bool(sign)}
     return list(points.values())
 
 
-def nearest_collectible(points, location, kind, excluded, maximum):
+def nearest_collectible(points, location, kind, excluded, maximum, marked=(), program_marked=()):
     if not math.isfinite(maximum) or maximum<=0:
         raise ValueError('거리 임계값은 양수여야 합니다.')
     x,y=float(location['lng']),float(location['lat'])
@@ -133,10 +159,16 @@ def nearest_collectible(points, location, kind, excluded, maximum):
     fallback=not preferred_near and opposite_near
     selected_plane=not underground if fallback else underground
     candidates=[(d,id,p) for d,id,p in nearby if p['underground']==selected_plane and id not in excluded]
-    if not candidates:
-        return None,'같은 종류·지상/지하의 미획득 후보 없음'
-    distance,_,point=min(candidates,key=lambda item:(item[0],item[1]))
+    distance,_,point=min(candidates,key=lambda item:(item[0],item[1])) if candidates else (math.inf,0,None)
     if distance>maximum:
+        if kind=='chest':
+            close=[(d,id) for d,id,p in nearby if p['underground']==selected_plane
+                   and id in marked and d<=max(maximum*.5,5.0)]
+            if close:
+                id=min(close)[1]
+                return None,'이미 마킹되었습니다' if id in program_marked else '이미 마킹되었을수 있습니다'
+        if not candidates:
+            return None,'같은 종류·지상/지하의 미획득 후보 없음'
         return None,f'가장 가까운 후보 {distance:.2f} > 거리 제한 {maximum:g}'
     return dict(point,distance=distance,map_underground=underground,
                 plane_selection='nearby-point-fallback' if fallback else 'map-floor'),None
@@ -211,11 +243,13 @@ class RegistrationSession:
             self.catalogs[map_id]=(time.monotonic(),await asyncio.to_thread(fetch_catalog,map_id))
         return self.catalogs[map_id][1]
 
-    async def register(self, file, read_record, write_record, reserved):
+    async def register(self, file, read_record, write_record, reserved, registered=None):
         record=read_record(file)
         state=record.get('registration',{})
         if record.get('queue_state') in ('held','deleted'):
             return {'status':'ignored','reason':'큐에서 보관 또는 삭제한 항목'}
+        if state.get('action')=='unmark':
+            return await self.unregister(file,read_record,write_record)
         if state.get('status')=='marked':
             return state
         if not record.get('register_requested'):
@@ -230,9 +264,12 @@ class RegistrationSession:
             if target is None:
                 marked=await client.read()
                 points=await self.points(int(location['map']))
-                target,reason=nearest_collectible(points,location,kind,
-                    marked|reserved(file,int(location['map'])),maximum)
+                excluded=marked|reserved(file,int(location['map']))
+                target,reason=nearest_collectible(points,location,kind,excluded,maximum,marked=marked)
                 if target is None:
+                    if reason=='이미 마킹되었을수 있습니다' and registered is not None:
+                        _,reason=nearest_collectible(points,location,kind,excluded,maximum,
+                            marked=marked,program_marked=registered(file,int(location['map'])))
                     state.update(status='unregistered',reason=reason)
                     write_record(file,{'registration':state})
                     return state
@@ -248,10 +285,35 @@ class RegistrationSession:
                     if target['id'] not in await client.read():
                         raise ValueError(f'고정된 대상 거리 {target["distance"]:.2f} > 거리 제한 {maximum:g}')
             outcome=await client.set_mark(target['id'],True)
-            state.update(status='marked',reason='공식 지도 저장 확인',outcome=outcome)
+            state.update(status='marked',reason='공식 지도 저장 확인',outcome=outcome,
+                         marked_at=datetime.now(timezone.utc).isoformat())
         except Exception as exc:
             state.update(status='unregistered',reason=str(exc))
         write_record(file,{'registration':state})
+        return state
+
+    async def unregister(self,file,read_record,write_record):
+        record=read_record(file)
+        state=record.get('registration',{})
+        if record.get('queue_state') in ('held','deleted'):return state
+        if state.get('status')=='unmarked':
+            write_record(file,{'register_requested':False,'queue_state':'held'})
+            return state
+        state['action']='unmark'
+        try:
+            target=state['target']
+            if record.get('kind')!=target['kind'] or int(target['map'])<=0 or int(target['id'])<=0:
+                raise ValueError('등록 해제 대상 기록이 올바르지 않습니다.')
+            # Persist the exact target and inverse operation before a possible POST.
+            state.update(action='unmark',status='sending',reason='등록 해제 확인 중')
+            write_record(file,{'registration':state})
+            await self.open()
+            outcome=await OfficialMap(self.page,int(target['map'])).set_mark(int(target['id']),False)
+            state.update(status='unmarked',reason='공식 지도 등록 해제 확인',outcome=outcome)
+            write_record(file,{'registration':state,'register_requested':False,'queue_state':'held'})
+        except Exception as exc:
+            state.update(status='unregistered',reason='등록 해제 실패: '+str(exc))
+            write_record(file,{'registration':state})
         return state
 
 

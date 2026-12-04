@@ -2,6 +2,7 @@
 #include <GLFW/glfw3.h>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -59,7 +60,7 @@ static MiniMap::Locate locateWith(MapLocator::Index& index) {
 
 // genshin-overlay.exe --minimap <screenshot>
 // finds the player from the minimap on one image of the whole game, map closed
-static int locatePlayer(const std::string& imagePath, const MiniMap::Area* area = nullptr) {
+static int locatePlayer(const std::string& imagePath, const MiniMap::Area* area = nullptr, const MiniMap::Spot* previous = nullptr) {
     cv::Mat image = cv::imread(imagePath, cv::IMREAD_COLOR);
     if (image.empty()) {
         std::cerr << "Could not read " << imagePath << std::endl;
@@ -72,10 +73,17 @@ static int locatePlayer(const std::string& imagePath, const MiniMap::Area* area 
     cv::Mat mini = MiniMap::shrink(grab);
     MapLocator::Index index;
     MiniMap::Watcher watcher(locateWith(index));
+    if (previous) watcher.Remember(*previous);
     if (area) watcher.SearchFirst(*area);
     auto start = std::chrono::steady_clock::now();
     // the way the live thread looks with no last spot
     MiniMap::Spot spot = watcher.Look(grab, 0.0);
+    // A failed area hint schedules the wider search for the next look. A
+    // one-shot call must take that look before returning a failure.
+    if (!spot.found && area) spot = watcher.Look(grab, 1.0);
+    // Keep this extra scale in the one-shot fallback. Teaching the live
+    // tracker that 2x is already known can snap intermediate zooms to it.
+    if (!spot.found) spot = MiniMap::anywhere(mini, 2.0);
     auto searched = std::chrono::steady_clock::now();
     if (!spot.found) {
         std::cout << "No minimap found, best score " << spot.score << ", search " << std::chrono::duration<double, std::milli>(searched - start).count() << " ms" << std::endl;
@@ -206,14 +214,26 @@ int main(int argc, char** argv) {
         return locateImage(argv[2]);
     }
     if (argc >= 3 && std::string(argv[1]) == "--minimap") {
-        if (argc == 8) {
+        if (argc == 8 || argc == 11) {
             try {
                 MiniMap::Area area;
                 area.mapId = std::stoi(argv[3]);
                 area.left = std::stod(argv[4]); area.top = std::stod(argv[5]);
                 area.right = std::stod(argv[6]); area.bottom = std::stod(argv[7]);
-                if (!(area.right > area.left && area.bottom > area.top && area.right-area.left <= 2000 && area.bottom-area.top <= 2000)) return 1;
-                return locatePlayer(argv[2], &area);
+                if (!(area.mapId>0 && std::isfinite(area.left) && std::isfinite(area.right) &&
+                      std::isfinite(area.top) && std::isfinite(area.bottom) && area.right > area.left &&
+                      area.bottom > area.top && area.right-area.left <= 2000 && area.bottom-area.top <= 2000)) return 1;
+                MiniMap::Spot previous;
+                if (argc==11) {
+                    previous.mapId=area.mapId;
+                    previous.lng=(area.left+area.right)/2;
+                    previous.lat=(area.top+area.bottom)/2;
+                    previous.groupId=std::stoi(argv[8]);previous.floorId=std::stoi(argv[9]);
+                    previous.zoom=std::stod(argv[10]);
+                    if (previous.groupId<0 || previous.floorId<0 || !std::isfinite(previous.zoom) || previous.zoom<.5 || previous.zoom>5) return 1;
+                    previous.found=true;
+                }
+                return locatePlayer(argv[2], &area, argc==11 ? &previous : nullptr);
             } catch (...) { return 1; }
         }
         return locatePlayer(argv[2]);

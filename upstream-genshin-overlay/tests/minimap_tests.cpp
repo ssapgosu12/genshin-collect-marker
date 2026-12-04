@@ -217,6 +217,15 @@ TEST_CASE("the player is followed into a city, where the minimap zooms in", "[mi
     CHECK(spot.lng == Approx(910.0).margin(1.5));
 }
 
+TEST_CASE("the explicit two-times fallback finds a minimap without a feature locator", "[minimap]") {
+    loadData();
+    const auto spot = MiniMap::anywhere(miniAt(905.0, 700.0, 2.0), 2.0);
+    REQUIRE(spot.found);
+    CHECK(spot.zoom == 2.0);
+    CHECK(spot.lng == Approx(905.0).margin(1.5));
+    CHECK(spot.lat == Approx(700.0).margin(1.5));
+}
+
 TEST_CASE("a zoom nobody told it about is worked out and kept", "[minimap]") {
     loadData();
     MiniMap::Watcher watcher;

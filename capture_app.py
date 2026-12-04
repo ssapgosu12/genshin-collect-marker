@@ -29,12 +29,20 @@ from tkinter import ttk, messagebox
 from PIL import Image, ImageChops, ImageEnhance, ImageDraw, ImageTk
 import numpy as np
 import cv2
-from official_mark import RegistrationSession, collectible_place
+from official_mark import RegistrationSession, OfficialMap, collectible_place, collectible_name
 
 ROOT = Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parent
-APP_VERSION = '0.2.0-rc5'
+APP_VERSION = '0.2.0-rc11'
 PATCH_NOTES = (
-    '2026-12-01\n'
+    '2026-12-04\n'
+    '• 가까운 미획득 상자가 없으면 주변의 기존 마킹과 이 프로그램의 등록 기록을 확인해 안내합니다.\n'
+    '• 알림에 상자 세부 종류와 신의 눈 속성을 표시합니다.\n'
+    '• 기타 단축키로 모라상자·음반·전망 포인트·서적·레시피·중요 아이템을 등록합니다.\n'
+    '• Ctrl+수집 단축키로 같은 종류의 최근 등록 1개를 해제합니다.\n'
+    '• 앱 시작 시 등록용 지도를 미리 준비합니다.\n'
+    '• 알림 지도 범위를 직전 버전의 가로·세로 80%로 줄여 확대했습니다.\n'
+    '• 완료 알림의 지도 범위를 가로·세로 각각 75%로 줄여 확대했습니다.\n'
+    '• 최근 확인된 미니맵 위치와 배율을 재사용하고, 2배 확대 화면의 재검색을 보강했습니다.\n'
     '• 수집 완료 팝업의 유지·페이드 시간을 1.5배로 늘렸습니다.\n'
     '• 마커 위의 수락 대기 말풍선을 본체에 붙은 표시로 함께 처리합니다.\n'
     '• 등록 완료 알림에 공식 지도 위치와 마킹한 수집품을 표시합니다.\n'
@@ -55,11 +63,11 @@ VOICE_CHARACTERS = {'klee':'클레','nahida':'나히다','kachina':'카치나','
     'linnea':'린네아','noelle':'노엘','sucrose':'설탕','diona':'디오나','yae':'야에 미코',
     'raiden':'라이덴 쇼군','ayaka':'아야카','vesna':'베스나','citlali':'시틀라리',
     'columbina':'콜롬비나','sandrone':'산드로네','ganyu':'감우','collei':'콜레이'}
-KINDS = {0x30: ('oculus', '신의눈'), 0xBD: ('chest', '상자'), 0xBB: ('mora', '모라상자')}
+KINDS = {0x30: ('oculus', '신의 눈'), 0xBD: ('chest', '상자'), 0xBB: ('mora', '기타')}
 KEY_OPTIONS = {'0':0x30,'-':0xBD,'=':0xBB,**{str(i):0x30+i for i in range(1,10)},
                **{chr(i):i for i in range(65,91)},**{f'F{i}':0x6F+i for i in range(1,13)},
                **{f'Num{i}':0x60+i for i in range(10)}}
-KIND_NAMES={'oculus':'신의눈','chest':'상자','mora':'모라상자'}
+KIND_NAMES={'oculus':'신의 눈','chest':'상자','mora':'기타'}
 RESULT_RE = re.compile(r'map (\d+), group (\d+), floor (\d+)\)\s+lat ([\d.-]+)\s+lng ([\d.-]+)\s+zoom ([\d.]+)\s+score ([\d.]+)\s+search ([\d.]+) ms')
 
 
@@ -175,6 +183,14 @@ def notification(kind,text):
         return ('위치 인식됨 · 등록 확인 중',text,'#806015',0)
     if kind=='registered':
         return ('등록 완료',text,'#146441',8000)
+    if kind=='unmarking':
+        return ('등록 해제 확인 중',text,'#806015',0)
+    if kind=='unmarked':
+        return ('등록 해제 완료',text,'#245a85',8000)
+    if kind=='info' and text.startswith('등록 해제:'):
+        return ('등록 해제',text,'#245a85',8000)
+    if kind=='info' and text in ('이미 마킹되었습니다','이미 마킹되었을수 있습니다'):
+        return (text,'주변 상자의 기존 획득 표시를 확인했습니다.','#806015',8000)
     if kind=='error':
         return ('미등록' if text.startswith('미등록') else '처리 오류',text,'#992f35',12000)
     return None
@@ -221,9 +237,13 @@ def marked_map_preview(target,location):
                         terrain=Image.blend(terrain,Image.new('RGB',terrain.size,'#17212a'),.45)
                         terrain.paste(overlay,(0,0),overlay)
                         layer_shown=True
-    result=terrain.resize((320,180),Image.Resampling.LANCZOS)
+    view_width,view_height=width*.60,height*.60
+    view_left=center_x-left-view_width/2
+    view_top=center_y-top-view_height/2
+    result=terrain.resize((320,180),Image.Resampling.LANCZOS,
+                          box=(view_left,view_top,view_left+view_width,view_top+view_height))
     draw=ImageDraw.Draw(result)
-    x=(center_x-left)*320/width;y=(center_y-top)*180/height
+    x,y=160,90
     draw.ellipse((x-11,y-11,x+11,y+11),fill='#e94f38',outline='white',width=3)
     draw.line((x-4,y,x-1,y+3,x+5,y-4),fill='white',width=2)
     result.info['underground_layer']=layer_shown
@@ -341,6 +361,8 @@ def recognize_brightness(input_path, dark_factor=.6, notify=lambda text:None, ar
         try:
             command=[str(EXE),'--minimap',str(path)]
             if area: command.extend(str(area[key]) for key in ('map','left','top','right','bottom'))
+            if area and 'zoom' in area:
+                command.extend(str(area[key]) for key in ('group','floor','zoom'))
             process=subprocess.run(command,cwd=EXE.parent,
                 capture_output=True,text=True,encoding='utf8',errors='replace',timeout=120,
                 creationflags=subprocess.CREATE_NO_WINDOW)
@@ -371,8 +393,12 @@ def previous_area(file):
             if record.get('registration',{}).get('status')!='marked': continue
             loc=record['location']; x,y=float(loc['lng']),float(loc['lat'])
             if not math.isfinite(x) or not math.isfinite(y): continue
-            return dict(map=int(loc['map']),left=x-500,top=y-500,right=x+500,bottom=y+500)
-        except (ValueError,KeyError,OSError): continue
+            area=dict(map=int(loc['map']),left=x-500,top=y-500,right=x+500,bottom=y+500)
+            zoom=float(loc.get('zoom',0))
+            if math.isfinite(zoom) and .5<=zoom<=5:
+                area.update(group=int(loc.get('group',0)),floor=int(loc.get('floor',0)),zoom=zoom)
+            return area
+        except (ValueError,TypeError,KeyError,OSError): continue
     return None
 
 
@@ -950,7 +976,7 @@ class KeyEdges:
     def __init__(self):
         self.down = set()
 
-    def event(self, key, pressed, allowed, mapping=None):
+    def event(self, key, pressed, allowed, mapping=None, undo=False):
         mapping=KINDS if mapping is None else mapping
         if not pressed:
             self.down.discard(key)
@@ -958,7 +984,7 @@ class KeyEdges:
         repeated = key in self.down
         self.down.add(key)
         if not repeated and allowed and key in mapping:
-            return mapping[key][0]
+            return ('undo',mapping[key][0]) if undo else mapping[key][0]
         return None
 
 
@@ -999,7 +1025,8 @@ class Windows:
         previous=None
         while not stop.is_set():
             hwnd = self.game()
-            modifiers = any(self.u.GetAsyncKeyState(k) & 0x8000 for k in (0x10,0x11,0x12,0x5B,0x5C))
+            control=bool(self.u.GetAsyncKeyState(0x11)&0x8000)
+            modifiers = any(self.u.GetAsyncKeyState(k) & 0x8000 for k in (0x10,0x12,0x5B,0x5C))
             mapping=get_bindings()
             signature=tuple(sorted(mapping.items()))
             if signature!=previous:
@@ -1008,8 +1035,8 @@ class Windows:
             for key in mapping:
                 pressed = bool(self.u.GetAsyncKeyState(key) & 0x8000)
                 if pressed and key not in edges.down:
-                    notify(('info', f'입력 확인: VK={key}, 원신={bool(hwnd)}, 보조키={modifiers}'))
-                kind = edges.event(key, pressed, bool(hwnd) and not modifiers,mapping)
+                    notify(('info', f'입력 확인: VK={key}, 원신={bool(hwnd)}, Ctrl={control}, 기타 보조키={modifiers}'))
+                kind = edges.event(key, pressed, bool(hwnd) and not modifiers,mapping,undo=control)
                 if kind:
                     emit((kind, hwnd, time.monotonic()))
             stop.wait(.01)
@@ -1118,7 +1145,7 @@ class App:
         self.queue_tree=ttk.Treeview(queue_frame,columns=('kind','state','reason'),show='tree headings',selectmode='extended',height=10)
         self.queue_tree.heading('#0',text='캡처 시각 / 파일')
         self.queue_tree.column('#0',width=280)
-        for col,title,width in [('kind','종류',80),('state','상태',90),('reason','미등록 사유',390)]:
+        for col,title,width in [('kind','종류',170),('state','상태',90),('reason','미등록 사유',300)]:
             self.queue_tree.heading(col,text=title)
             self.queue_tree.column(col,width=width)
         scroll=ttk.Scrollbar(queue_frame,orient='vertical',command=self.queue_tree.yview)
@@ -1172,6 +1199,9 @@ class App:
             try:
                 if not self.login_ready.is_set():
                     raise ValueError('먼저 지도 열기에서 공식 지도 로그인을 완료하세요.')
+                if isinstance(kind,tuple) and kind[0]=='undo':
+                    self.recognize_jobs.put(kind)
+                    continue
                 maximum=self.max_distance
                 if maximum is None:
                     raise ValueError('거리 제한에 양수를 입력하세요.')
@@ -1212,6 +1242,16 @@ class App:
         loop=asyncio.new_event_loop()
         session=RegistrationSession()
         try:
+            if self.login_ready.is_set() and not self.stop.is_set():
+                self.messages.put(('info','공식 지도 등록을 미리 준비하고 있습니다. 캡처는 대기열에 저장됩니다.'))
+                try:
+                    loop.run_until_complete(session.open())
+                    loop.run_until_complete(OfficialMap(session.page,2).read())
+                    loop.run_until_complete(session.points(2))
+                    self.messages.put(('info','공식 지도 등록 준비 완료'))
+                except Exception as exc:
+                    loop.run_until_complete(session.close())
+                    self.messages.put(('info','지도 자동 준비 실패 — 등록할 때 다시 연결합니다: '+str(exc)))
             while True:
                 file=self.recognize_jobs.get()
                 try:
@@ -1226,6 +1266,8 @@ class App:
                         with self.storage_lock:
                             delete_capture_images(file[1])
                         self.messages.put(('refresh',''))
+                    elif isinstance(file,tuple) and file[0]=='undo':
+                        loop.run_until_complete(self.undo_latest(file[1],session))
                     elif file=='update_map':
                         try:
                             update_map_data(self.messages.put)
@@ -1238,6 +1280,7 @@ class App:
                         if not self.login_ready.is_set():
                             self.messages.put(('setup_pending','첫 실행: 공식 지도에 로그인해 주세요. 확인되면 캡처 키가 활성화됩니다.'))
                             loop.run_until_complete(session.ensure_login(self.stop))
+                            loop.run_until_complete(session.points(2))
                             self.login_ready.set()
                             self.messages.put(('setup_complete','로그인 확인 완료 — 준비됨. 설정된 캡처 키를 사용하세요.'))
                         else:
@@ -1283,7 +1326,7 @@ class App:
             record.update(updates)
             atomic_json(file.with_suffix('.json'),record)
 
-    def reserved_points(self,file,map_id):
+    def reserved_points(self,file,map_id,marked_only=False):
         reserved=set()
         with self.storage_lock:
             for other in CAPTURES.glob('*_KST_*.json'):
@@ -1291,13 +1334,51 @@ class App:
                     continue
                 record=json.loads(other.read_text(encoding='utf8'))
                 target=record.get('registration',{}).get('target')
-                if target and target['map']==map_id:
+                undone=record.get('registration',{}).get('status')=='unmarked'
+                if marked_only and record.get('registration',{}).get('status')!='marked':continue
+                if target and target['map']==map_id and not undone:
                     reserved.add(target['id'])
         return reserved
+
+    async def undo_latest(self,kind,session):
+        candidates=[]
+        with self.lock:
+            for path in CAPTURES.glob('*_KST_*.json'):
+                record=self.read_event(path.with_suffix('.png'))
+                state=record.get('registration',{})
+                eligible=state.get('status')=='marked' or (state.get('action')=='unmark' and state.get('status')!='unmarked')
+                if record.get('kind')!=kind or not eligible or not state.get('target'):continue
+                if record.get('queue_state') in ('held','deleted'):continue
+                completed=path.stat().st_mtime
+                if state.get('marked_at'):
+                    try:completed=datetime.fromisoformat(state['marked_at']).timestamp()
+                    except (ValueError,TypeError):pass
+                candidates.append((completed,path.name,path.with_suffix('.png')))
+            if not candidates:
+                self.messages.put(('info','등록 해제: '+KIND_NAMES[kind]+'의 최근 등록이 없습니다.'))
+                return
+            file=max(candidates)[2]
+            self.processing=file
+        try:
+            self.messages.put(('unmarking',KIND_NAMES[kind]+'의 최근 등록을 확인하고 있습니다.'))
+            state=await session.unregister(file,self.read_event,self.write_event)
+            if state.get('status')=='unmarked':
+                self.messages.put(('unmarked',collectible_name(state['target'])+f' · 핀 {state["target"]["id"]}'))
+            else:self.messages.put(('error',state.get('reason','등록 해제 확인 실패')))
+        finally:
+            with self.lock:self.processing=None
+            self.messages.put(('refresh',''))
 
     async def process_capture(self,file,session):
         record=self.read_event(file)
         if record.get('queue_state') in ('held','deleted') or record.get('registration',{}).get('status')=='marked':
+            return
+        if record.get('registration',{}).get('action')=='unmark':
+            state=await session.unregister(file,self.read_event,self.write_event)
+            if state.get('status')=='unmarked':
+                self.messages.put(('unmarked',collectible_name(state['target'])+f' · 핀 {state["target"]["id"]}'))
+            else:self.messages.put(('error',state.get('reason','등록 해제 확인 실패')))
+            self.cleanup()
             return
         if record.get('status')!='located':
             started=time.monotonic()
@@ -1331,7 +1412,8 @@ class App:
         record=self.read_event(file)
         if record.get('status')=='located' and record.get('register_requested'):
             self.messages.put(('located','공식 지도에 저장됐는지 확인하고 있습니다.'))
-            state=await session.register(file,self.read_event,self.write_event,self.reserved_points)
+            state=await session.register(file,self.read_event,self.write_event,self.reserved_points,
+                registered=lambda file,map_id:self.reserved_points(file,map_id,marked_only=True))
             if state['status']=='marked':
                 target=state['target']
                 plane='지하' if target['underground'] else '지상'
@@ -1345,12 +1427,15 @@ class App:
                     place=await asyncio.wait_for(asyncio.to_thread(collectible_place,target),timeout=2)
                 except Exception:
                     pass
-                text=f'{KIND_NAMES.get(record["kind"],record["kind"])} · 약 {target["distance"]:.1f}m\n{place} · {plane}'
+                text=f'{collectible_name(target)} · 약 {target["distance"]:.1f}m\n{place} · {plane}'
                 if preview is not None and target['underground'] and not preview.info.get('underground_layer'):
                     text+='\n지상 지도 기준 위치'
                 self.messages.put(('registered',{'text':text,'preview':preview}))
             else:
-                self.messages.put(('error','미등록: '+state.get('reason','저장 확인 실패')))
+                reason=state.get('reason','저장 확인 실패')
+                if reason in ('이미 마킹되었습니다','이미 마킹되었을수 있습니다'):
+                    self.messages.put(('info',reason))
+                else:self.messages.put(('error','미등록: '+reason))
         self.cleanup()
 
     def pending_files(self, only_unprocessed=False):
@@ -1362,7 +1447,9 @@ class App:
                     continue
                 status=record.get('status','pending')
                 registration=record.get('registration',{})
-                if record.get('register_requested'):
+                if registration.get('action')=='unmark':
+                    wanted=registration.get('status')!='unmarked'
+                elif record.get('register_requested'):
                     wanted=registration.get('status')!='marked'
                     if only_unprocessed:
                         wanted=wanted and (status=='pending' or (status=='located' and (registration.get('status') in ('pending','sending') or bool(registration.get('target')))))
@@ -1378,7 +1465,7 @@ class App:
             self.enqueue(file)
 
     def update_key_text(self):
-        self.key_text.set('     '.join(f'{self.settings["bindings"][k]}  {name}' for k,name in KIND_NAMES.items()))
+        self.key_text.set('     '.join(f'{self.settings["bindings"][k]}  {name}' for k,name in KIND_NAMES.items())+'\nCtrl+각 단축키: 최근 등록 해제')
 
     def binding_menu(self):
         dialog=tk.Toplevel(self.ui)
@@ -1510,7 +1597,7 @@ class App:
                 state=record.get('queue_state','active')
                 if state=='deleted' or record.get('registration',{}).get('status')=='marked':
                     continue
-                pending=record.get('status')!='located' or record.get('register_requested')
+                pending=record.get('status')!='located' or record.get('register_requested') or record.get('registration',{}).get('action')=='unmark'
                 if pending or state=='held':
                     yield file,record
             except Exception as exc:
@@ -1528,7 +1615,9 @@ class App:
                 if file in self.active:
                     state='처리 중' if file==self.processing else '처리 대기'
             reason=record.get('registration',{}).get('reason') or record.get('error','')
-            self.queue_tree.insert('', 'end',iid=file.name,text=file.stem,values=(KIND_NAMES.get(record.get('kind'),'—'),state,reason))
+            target=record.get('registration',{}).get('target')
+            name=collectible_name(target) if target else KIND_NAMES.get(record.get('kind'),'—')
+            self.queue_tree.insert('', 'end',iid=file.name,text=file.stem,values=(name,state,reason))
             if file.name in selected:
                 self.queue_tree.selection_add(file.name)
 
