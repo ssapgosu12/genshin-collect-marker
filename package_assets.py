@@ -44,7 +44,12 @@ for relative in ['build-work/capture-hdr.exe','upstream-genshin-overlay/build/Re
     destination=target/relative;destination.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(source,destination)
 for relative in ['sounds','upstream-genshin-overlay/build/Release/map_data','THIRD_PARTY_LICENSES']:
     shutil.copytree(root/relative,target/relative,dirs_exist_ok=True,ignore=shutil.ignore_patterns('.playback','map-index.bin.gz','published-index.json'))
-for name in ['README.md','LICENSE','THIRD_PARTY_NOTICES.md']:shutil.copy2(root/name,target/name)
+for name in ['README.md','LICENSE','THIRD_PARTY_NOTICES.md','reward-links.json','reward-reference.html']:shutil.copy2(root/name,target/name)
 templates=root/'map-overlay-templates.npz'
 if templates.is_file():shutil.copy2(templates,target/templates.name)
+model=(target if portable else target/'_internal')/'minimap_model'
+model.mkdir(parents=True,exist_ok=True)
+for name in ['maps.json','net.npz','points.npz','underground.npz']+(['hd_predict.py'] if portable else []):
+    shutil.copy2(root/'minimap_model'/name,model/name)
+shutil.copytree(root/'docs/images',target/'docs/images',dirs_exist_ok=True)
 print(target)

@@ -54,13 +54,18 @@ static int locateImage(const std::string& imagePath, double px = -1, double py =
 
 // the map matching for the minimap commands, like the live thread has it
 static MiniMap::Locate locateWith(MapLocator::Index& index) {
-    index.Load(Helpers::exeDirectory() / "map_data" / "manifest.tsv");
-    return [&index](const cv::Mat& grab) { return index.Match(grab, grab.cols / 2.0, grab.rows / 2.0, false, false); };
+    return [&index, prepared = false](const cv::Mat& grab) mutable {
+        if (!prepared) {
+            prepared = true;
+            index.Load(Helpers::exeDirectory() / "map_data" / "manifest.tsv");
+        }
+        return index.Match(grab, grab.cols / 2.0, grab.rows / 2.0, false, false);
+    };
 }
 
 // genshin-overlay.exe --minimap <screenshot>
 // finds the player from the minimap on one image of the whole game, map closed
-static int locatePlayer(const std::string& imagePath, const MiniMap::Area* area = nullptr, const MiniMap::Spot* previous = nullptr) {
+static int locatePlayer(const std::string& imagePath, const MiniMap::Area* area = nullptr, const MiniMap::Spot* previous = nullptr, std::string scaleMode = "") {
     cv::Mat image = cv::imread(imagePath, cv::IMREAD_COLOR);
     if (image.empty()) {
         std::cerr << "Could not read " << imagePath << std::endl;
@@ -77,13 +82,20 @@ static int locatePlayer(const std::string& imagePath, const MiniMap::Area* area 
     if (area) watcher.SearchFirst(*area);
     auto start = std::chrono::steady_clock::now();
     // the way the live thread looks with no last spot
-    MiniMap::Spot spot = watcher.Look(grab, 0.0);
-    // A failed area hint schedules the wider search for the next look. A
-    // one-shot call must take that look before returning a failure.
-    if (!spot.found && area) spot = watcher.Look(grab, 1.0);
-    // Keep this extra scale in the one-shot fallback. Teaching the live
-    // tracker that 2x is already known can snap intermediate zooms to it.
-    if (!spot.found) spot = MiniMap::anywhere(mini, 2.0);
+    MiniMap::Spot spot;
+    if (scaleMode == "--scale-standard") {
+        spot = watcher.SearchScales(mini, area, {1.0, 2.0, 2.25, 3.0});
+    } else if (scaleMode == "--scale-double") {
+        spot = watcher.SearchScales(mini, area, {2.0, 2.25});
+    } else if (scaleMode == "--scale-intermediate") {
+        spot = watcher.SearchScales(mini, area, {1.5, 2.5, 3.25});
+    } else {
+        spot = watcher.Look(grab, 0.0);
+        // A failed area hint schedules the wider search for the next look.
+        if (!spot.found && area) spot = watcher.Look(grab, 1.0);
+        // Keep 2x out of the live tracker to avoid snapping intermediate zooms.
+        if (!spot.found && scaleMode.empty()) spot = MiniMap::anywhere(mini, 2.0);
+    }
     auto searched = std::chrono::steady_clock::now();
     if (!spot.found) {
         std::cout << "No minimap found, best score " << spot.score << ", search " << std::chrono::duration<double, std::milli>(searched - start).count() << " ms" << std::endl;
@@ -97,13 +109,13 @@ static int locatePlayer(const std::string& imagePath, const MiniMap::Area* area 
     // again from a bit off, the way it's followed
     MiniMap::Spot again = MiniMap::nearby(mini, spot.mapId, spot.lat + 6.0, spot.lng - 9.0, false, spot.zoom);
     searched = std::chrono::steady_clock::now();
-    for (int i = 0; i < 100; ++i) again = MiniMap::nearby(mini, spot.mapId, spot.lat + 6.0, spot.lng - 9.0, false, spot.zoom);
+    for (int i = 0; i < 1; ++i) again = MiniMap::nearby(mini, spot.mapId, spot.lat + 6.0, spot.lng - 9.0, false, spot.zoom);
     auto followed = std::chrono::steady_clock::now();
 
     std::cout << MapTracking::GetMapName(spot.mapId) << " (map " << spot.mapId << ", group " << spot.groupId << ", floor " << spot.floorId << ")  lat " << spot.lat << "  lng " << spot.lng
         << "  zoom " << spot.zoom << "  score " << spot.score << "  search " << std::chrono::duration<double, std::milli>(searched - start).count() << " ms" << std::endl;
     std::cout << "from nearby: lat " << again.lat << "  lng " << again.lng << "  score " << again.score
-        << "  " << std::chrono::duration<double, std::milli>(followed - searched).count() / 100.0 << " ms" << std::endl;
+        << "  " << std::chrono::duration<double, std::milli>(followed - searched).count() << " ms" << std::endl;
     return 0;
 }
 
@@ -207,13 +219,21 @@ int main(int argc, char** argv) {
         return replayMinimap(argv[2], argv[3], argc >= 5 ? std::stod(argv[4]) : 5.0, argc >= 6 && std::string(argv[5]) == "timed");
     }
     if (argc >= 3 && std::string(argv[1]) == "--locate") {
-        if (argc == 5) {
+        if (argc == 5 || (argc == 6 && std::string(argv[5]) == "--low-resource")) {
+            if (argc == 6) cv::setNumThreads(2);
             try { return locateImage(argv[2], std::stod(argv[3]), std::stod(argv[4])); }
             catch (...) { return 1; }
         }
         return locateImage(argv[2]);
     }
     if (argc >= 3 && std::string(argv[1]) == "--minimap") {
+        std::string scaleMode;
+        const std::string option = argv[argc - 1];
+        if (option == "--scale-base" || option == "--scale-double" ||
+            option == "--scale-standard" || option == "--scale-intermediate") {
+            scaleMode = option;
+            --argc;
+        }
         if (argc == 8 || argc == 11) {
             try {
                 MiniMap::Area area;
@@ -233,10 +253,10 @@ int main(int argc, char** argv) {
                     if (previous.groupId<0 || previous.floorId<0 || !std::isfinite(previous.zoom) || previous.zoom<.5 || previous.zoom>5) return 1;
                     previous.found=true;
                 }
-                return locatePlayer(argv[2], &area, argc==11 ? &previous : nullptr);
+                return locatePlayer(argv[2], &area, argc==11 ? &previous : nullptr, scaleMode);
             } catch (...) { return 1; }
         }
-        return locatePlayer(argv[2]);
+        return argc == 3 ? locatePlayer(argv[2], nullptr, nullptr, scaleMode) : 1;
     }
     // genshin-overlay.exe --make-index <folder>, used by the map-index workflow
     if (argc >= 3 && std::string(argv[1]) == "--make-index") {

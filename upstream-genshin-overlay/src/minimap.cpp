@@ -989,6 +989,25 @@ namespace MiniMap {
         return best.alone();
     }
 
+    // One-shot retries compare the entire scale set before accepting a peak.
+    Spot Watcher::SearchScales(const cv::Mat& mini, const Area* area, const std::vector<double>& zooms) {
+        if (area) {
+            Search search;
+            search.area = *area;
+            search.mini = mini;
+            search.zooms = zooms;
+            Spot local = inArea(search);
+            if (local.found) return local;
+        }
+        Best best;
+        for (const auto& [mapId, grid] : grids) {
+            cv::Mat whole = wholeMap(mapId, grid, nullptr, nullptr);
+            for (double zoom : zooms) best.take(onMap(mini, whole, mapId, grid, zoom));
+        }
+        for (double zoom : zooms) best.take(anywhereFloors(mini, zoom, nullptr));
+        return best.alone();
+    }
+
     // Asks the map matching where the minimap is: map, floor and zoom in
     // one go. It finds the big map in a picture just as well, so the look
     // around there has to agree, and a zoom we don't know only counts with a

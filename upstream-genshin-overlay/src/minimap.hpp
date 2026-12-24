@@ -137,6 +137,7 @@ namespace MiniMap {
         const Spot& Look(const cv::Mat& grab, double seconds, bool* searched = nullptr);
         // search the whole map on the next look that doesn't find it nearby
         void SearchSoon(double seconds);
+        Spot SearchScales(const cv::Mat& mini, const Area* area, const std::vector<double>& zooms);
         // What the big map showed when it closed. A teleport lands somewhere
         // in there, so that's searched before the whole map.
         void SearchFirst(const Area& area);
