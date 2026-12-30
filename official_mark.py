@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import math
+import random
 import time
 import sys
 import subprocess
@@ -203,6 +204,7 @@ def reward_links():
     data=json.loads((ROOT/'reward-links.json').read_text(encoding='utf8'))
     index={}
     seen=set()
+    data.pop('catalog',None)
     locations=data.pop('locations',{})
     described=data.pop('described')
     moved=data.pop('moved',{})
@@ -372,15 +374,53 @@ def sync_changes(pairs,mode):
     return changes
 
 
+async def map_request(page,site,url,body=None):
+    """Use the persistent Chrome context, independently of the tab's current document."""
+    origin='https://gamedot.org' if site=='gamedot' else 'https://act.hoyolab.com'
+    if not url.startswith('https://gamedot.org/api/' if site=='gamedot' else API):
+        raise ValueError('지도 요청 주소 오류')
+    wait=0
+    for attempt in range(3):
+        if wait:await asyncio.sleep(wait)
+        try:
+            response=await page.context.request.fetch(url,method='POST' if body is not None else 'GET',
+                data=body,headers={'Origin':origin,'Referer':origin+'/','Cache-Control':'no-cache'},
+                timeout=9000,max_redirects=0)
+            try:
+                if response.status in (401,403) or 300<=response.status<400:
+                    raise RuntimeError(f'{MAP_NAMES[site]} 로그인 또는 권한 확인 필요 (HTTP {response.status})')
+                if site=='gamedot' and response.status in (429,500,502,503,504):
+                    # A capacity rejection will not improve by retrying immediately.
+                    stage='저장' if body is not None else '인증 조회' if url.endswith('/auth/me') else '핀 조회'
+                    headers=response.headers
+                    hint=headers.get('retry-after','') if isinstance(headers,dict) else ''
+                    delay=int(hint) if hint.isascii() and hint.isdigit() and len(hint)<=6 else 0
+                    overloaded=response.status==429 or bool(delay)
+                    if response.status==500 and 'text/plain' in str(headers.get('content-type','')):
+                        overloaded=overloaded or 'concurrent connections' in (await response.text()).lower()
+                    if overloaded or body is not None or attempt==2:
+                        reason='서버 혼잡' if overloaded else '서버 오류'
+                        err=RuntimeError(f'원신맵스 {reason} (HTTP {response.status}) · {stage} 실패')
+                        err.retry_after=max(30 if overloaded else 0,delay)
+                        raise err
+                    wait=1.0+attempt
+                    continue
+                if response.status in (408,502,503,504):
+                    raise TimeoutError(f'HTTP {response.status}')
+                if not response.ok:raise RuntimeError(f'{MAP_NAMES[site]} HTTP {response.status}')
+                data=await response.json()
+                if not isinstance(data,dict):raise ValueError('응답 형식')
+                return data
+            finally:
+                await response.dispose()
+        except (PlaywrightError,TimeoutError,ValueError) as exc:
+            if attempt or body is not None:
+                raise RuntimeError(f'{MAP_NAMES[site]} 응답 확인 실패 · {type(exc).__name__}') from exc
+            wait=.3
+
+
 async def gamedot_request(page,path,body=None):
-    return await page.evaluate('''async ([path,body])=>{
-        if(location.origin!=='https://gamedot.org')throw Error('게임닷 지도로 돌아가세요.');
-        const options={credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(20000)};
-        if(body)Object.assign(options,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-        const r=await fetch(path,options);
-        if(!r.ok)throw Error('게임닷 HTTP '+r.status);
-        return await r.json();
-    }''',[path,body])
+    return await map_request(page,'gamedot','https://gamedot.org'+path,body)
 
 
 SYNC_SCOPES={
@@ -488,8 +528,8 @@ async def sync_maps(session,spec,mode,selected,stop,notify,on_removed,on_game_re
     await session.open()
     page=getattr(session,'gamedot_page',None)
     if not page or page.is_closed() or page.context!=session.browser:
-        page=session.gamedot_page=await session.browser.new_page()
-        await page.goto('https://gamedot.org/genshin/map/'+code+'/wiki/'+str(wiki),wait_until='domcontentloaded')
+        await session.open(site='gamedot')
+        page=session.gamedot_page
     async def check_login():
         if (await gamedot_request(page,'/api/auth/me')).get('authenticated') is not True:
             raise RuntimeError('게임닷 로그인이 필요합니다.')
@@ -617,35 +657,62 @@ class RegistrationSession:
         self.visible=False
         self.gamedot_page=None
         self.enabled=lambda: ['official']
+        self.progress=lambda text:None
+        self.automatic=False
+        self.server_retry={}
+        self.open_lock=asyncio.Lock()
 
     async def open(self, visible=False, site='official'):
-        if (self.browser or self.page) and (not visible or self.visible):
+        async with self.open_lock:
+            await self._open(visible,site)
+
+    async def _open(self,visible,site):
+        if self.browser and not visible:
+            for tab in (self.page,self.gamedot_page):
+                if tab and not tab.is_closed():
+                    if site=='gamedot' and (not self.gamedot_page or self.gamedot_page.is_closed()):self.gamedot_page=tab
+                    if site=='official' and (not self.page or self.page.is_closed()):self.page=tab
+                    return
+            await self.close()
+        if visible and self.visible:
             try:
                 page=self.page if site=='official' else self.gamedot_page
-                if page and not page.is_closed():
-                    await page.evaluate('1')
-                    if visible:await page.bring_to_front()
+                if page and not page.is_closed() and (not self.browser or self.page is not self.gamedot_page):
+                    await page.bring_to_front()
                     return
                 page=await self.browser.new_page()
             except PlaywrightError:
                 await self.close()
         if not self.browser or (visible and not self.visible):
             await self.close()
+            if chrome_profile_busy():
+                raise RuntimeError('앱 전용 Chrome 창을 모두 닫은 후 다시 확인하세요.')
             self.runtime=await async_playwright().start()
-            self.browser=await self.runtime.chromium.launch_persistent_context(
-                str(ROOT/'official-browser-profile'),channel='chrome',headless=not visible,
-                viewport={'width':1280,'height':900})
+            try:
+                self.browser=await self.runtime.chromium.launch_persistent_context(
+                    str(ROOT/'official-browser-profile'),channel='chrome',headless=not visible,
+                    viewport={'width':1280,'height':900},timeout=15000)
+            except Exception:
+                await self.close()
+                raise
             self.visible=visible
             page=self.browser.pages[0] if self.browser.pages else await self.browser.new_page()
+        if not visible:
+            # Network requests use Chrome's session without rendering either interactive map.
+            if site=='gamedot':self.gamedot_page=page
+            else:self.page=page
+            return
         if site=='gamedot':
             await page.goto('https://gamedot.org/genshin/map/teyvat',wait_until='domcontentloaded',timeout=60000)
             self.gamedot_page=page
         else:
             shown=''
-            if visible:
-                tree=await asyncio.to_thread(catalog_get,2,'/v2/map/label/tree?')
+            try:
+                tree=await asyncio.wait_for(asyncio.to_thread(catalog_get,2,'/v2/map/label/tree?'),3)
                 labels,_=classified_labels(tree['tree'])
                 shown=','.join(str(label) for label in sorted(labels))
+            except (OSError,ValueError,KeyError,RuntimeError):
+                pass
             await page.goto(MAP+f'#/map/2?shown_types={shown}&zoom=-3.00',wait_until='domcontentloaded',timeout=60000)
             self.page=page
 
@@ -685,7 +752,9 @@ class RegistrationSession:
         if site=='official':
             await OfficialMap(self.page,2).read()
             return True
-        return (await gamedot_request(self.gamedot_page,'/api/auth/me')).get('authenticated') is True
+        authenticated=(await gamedot_request(self.gamedot_page,'/api/auth/me')).get('authenticated')
+        if type(authenticated)!=bool:raise RuntimeError('원신맵스 인증 응답 형식 오류')
+        return authenticated
 
     async def game_remaining(self,mid,points):
         if not await self.check_connection('gamedot'):
@@ -817,8 +886,6 @@ class RegistrationSession:
         return choices
 
     async def game_pair(self,target,data=None):
-        if data is None and not await self.check_connection('gamedot'):
-            raise RuntimeError('원신맵스 로그인이 필요합니다.')
         mid=target['map']
         if target['kind']=='oculus':
             spec=next((v for v in GAMEDOT_LISTS.values() if v[0]==mid and v[2]==target['label_id']),None)
@@ -830,7 +897,11 @@ class RegistrationSession:
                 spec=(mid,link['wiki'],0) if link.get('status')=='연결' else None
         if not spec:raise RuntimeError('원신맵스 단독 대응이 없는 핀입니다. 묶음은 지도 동기화에서 확인하세요.')
         code=GAMEDOT_MAPS[mid][0]
-        if data is None:data=await gamedot_request(self.gamedot_page,f'/api/sites/genshin/maps/{code}/pins?type=wiki&id={spec[1]}&state=true')
+        if data is None:
+            self.progress('원신맵스 · 로그인 및 수집품 목록 확인 중')
+            await self.open(site='gamedot')
+            path=f'/api/sites/genshin/maps/{code}/pins?type=wiki&id={spec[1]}&state=true'
+            data=await self.game_read(self.gamedot_page,path)
         if str(data['source']['refId'])!=str(spec[1]):raise RuntimeError('원신맵스 목록이 바뀌었습니다.')
         if 'member' in target:
             group=link['bundle']
@@ -878,25 +949,52 @@ class RegistrationSession:
                     pair['starts'].append(dict(pin=server,point=pid,b=flag))
         return pair
 
+    async def game_read(self,page,path):
+        # Avoid sending a second request into a known outage on the first recovery probe.
+        if self.automatic:
+            auth=await gamedot_request(page,'/api/auth/me')
+            if auth.get('authenticated') is False:raise RuntimeError('원신맵스 로그인이 필요합니다.')
+            if auth.get('authenticated') is not True:raise RuntimeError('원신맵스 인증 응답 형식 오류')
+            return await gamedot_request(page,path)
+        # Both independent reads must succeed. A public pin list alone is not proof of login.
+        auth,data=await asyncio.gather(gamedot_request(page,'/api/auth/me'),gamedot_request(page,path),
+                                       return_exceptions=True)
+        if isinstance(auth,BaseException):raise auth
+        if auth.get('authenticated') is False:raise RuntimeError('원신맵스 로그인이 필요합니다.')
+        if auth.get('authenticated') is not True:raise RuntimeError('원신맵스 인증 응답 형식 오류')
+        if isinstance(data,BaseException):raise data
+        return data
+
     async def set_game(self,state,desired):
         ref=state['game_pin']
         await self.open(site='gamedot')
         page=self.gamedot_page
         api='/api/sites/genshin/maps/'+GAMEDOT_MAPS[state['target']['map']][0]
         async def read():
-            if (await gamedot_request(page,'/api/auth/me')).get('authenticated') is not True:
-                raise RuntimeError('원신맵스 로그인이 필요합니다.')
-            data=await gamedot_request(page,api+'/pins/multiple?ids='+ref['pin']+'&state=true')
+            data=await self.game_read(page,api+'/pins/multiple?ids='+ref['pin']+'&state=true')
             values=[p['state'] for group in data['pins'] if str(group['server'])==ref['pin']
                     and group['mapCode']==GAMEDOT_MAPS[state['target']['map']][0]
                     for p in group['points'] if p['id']==ref['point']]
             if len(values)!=1 or type(values[0]) is not bool:raise RuntimeError('원신맵스 저장 상태 확인 실패')
             return values[0]
-        if await read()==desired:return False
+        # Only a fresh, authenticated snapshot of this exact pin may replace
+        # the redundant pre-read. Retries and undo always consult the server.
+        if not (desired and time.monotonic()<state.get('verified_until',0)) and await read()==desired:return False
         if 'gamedot' not in self.enabled():raise RuntimeError('원신맵스가 꺼져 있습니다.')
-        await gamedot_request(page,api+'/collect',dict(pin=ref['pin'],point=ref['point'],state=desired))
-        if await read()!=desired:raise RuntimeError('원신맵스 저장 확인 실패 · 같은 핀으로 재시도하세요.')
-        return True
+        failure=None
+        try:
+            await gamedot_request(page,api+'/collect',dict(pin=ref['pin'],point=ref['point'],state=desired))
+        except (RuntimeError,PlaywrightError,TimeoutError) as exc:
+            # A lost reply is ambiguous. Read back the same pin, never replay the POST.
+            failure=exc
+        if getattr(failure,'retry_after',0):
+            # Reconciliation happens on the queued attempt, before any further POST.
+            raise failure
+        for delay in (0,.35,1):
+            if delay:await asyncio.sleep(delay)
+            if await read()==desired:return True
+        if failure and 'HTTP 500' in str(failure):raise failure
+        raise RuntimeError('원신맵스 저장 확인 실패 · 같은 핀으로 재시도하세요.')
 
     async def close(self):
         self.gamedot_page=None
@@ -930,122 +1028,232 @@ class RegistrationSession:
 
     async def points(self, map_id):
         cached=self.catalogs.get(map_id)
-        if not cached or time.monotonic()-cached[0]>600:
-            self.catalogs[map_id]=(time.monotonic(),await asyncio.to_thread(fetch_catalog,map_id))
+        if self.automatic and not cached:
+            # A game-only retry after restarting must not require HoYoLAB to be online.
+            local=json.loads((ROOT/'reward-links.json').read_text('utf8')).get('catalog',{}).get(str(map_id))
+            if local:
+                self.catalogs[map_id]=(time.monotonic()-3540,local)
+                return local
+        if not cached or time.monotonic()-cached[0]>3600:
+            try:
+                fresh=await asyncio.wait_for(asyncio.to_thread(fetch_catalog,map_id),8)
+            except (OSError,RuntimeError,ValueError):
+                # The shipped public coordinates contain no account progress.
+                fresh=cached[1] if cached else json.loads((ROOT/'reward-links.json').read_text('utf8')).get('catalog',{}).get(str(map_id))
+                if not fresh:raise
+                self.progress('공식 수집품 목록 응답 지연 · 저장된 좌표 사용')
+                self.catalogs[map_id]=(time.monotonic()-3540,fresh)
+            else:
+                self.catalogs[map_id]=(time.monotonic(),fresh)
         return self.catalogs[map_id][1]
 
-    async def register_reward(self,file,record,write_record,reserved,registered,client):
+    async def register_reward(self,file,record,write_record,reserved,registered):
         state=record['registration']
         sites=state['destinations']
         mid=record['location']['map']
+        maximum=float(state['max_distance'])
+        self.progress('수집품 목록과 기존 등록 확인 중')
         points=await self.points(mid)
         by_id={p['id']:p for p in points}
-        marked=await client.read() if client else set()
-        maximum=float(state['max_distance'])
+        locked=state.get('target')
+        if locked:
+            current=by_id.get(locked['id'])
+            if (not current or locked['map']!=mid or locked['kind']!=record['kind']
+                    or not 0<=locked['distance']<=maximum
+                    or any(current[k]!=locked[k] for k in ('x','y','label_id','underground'))):
+                raise RuntimeError('고정된 보상 핀 정보 또는 거리 제한이 변경되었습니다.')
+            choices=[(locked,reward_for(locked) or {})]
+        else:
+            if record['kind'] in ('oculus','mora'):
+                point,reason=nearest_collectible(points,record['location'],record['kind'],set(),maximum)
+                if not point:raise RuntimeError(reason)
+                choices=[(point,{})]
+            else:
+                choices=self.reward_candidates(points,record['location'],maximum,state['search_basis'],state.get('recognize_starts',False))
+            held=reserved(file,mid)
+            prior=registered(file,mid) if registered and any(p['id'] in held for p,_ in choices) else set()
+
         def save():
             write_record(file,{'registration':state})
-        resume='operations' in state
-        if not resume:
-            choices=self.reward_candidates(points,record['location'],maximum,state['search_basis'],state.get('recognize_starts',False))
-            held=reserved(file,mid)
-            prior=registered(file,mid) if registered and held else set()
-            for target,link in choices:
-                oid=target['id']
-                if oid in held-prior:raise RuntimeError('같은 보상 등록 대기 중')
-                info=link.get('location',{})
-                focus=target.get('start_pin')
-                target['link_starts']=bool(focus) or state.get('link_starts',True)
-                multi='member' in target
-                if multi and 'gamedot' not in sites:
-                    raise RuntimeError('공통 핀의 개별 수집 확인에는 원신맵스가 필요합니다.')
-                pair=None
-                if 'gamedot' in sites and (not focus or focus[1]) and (link.get('status')=='연결' or multi):
-                    pair=await self.game_pair(target)
-                elif 'gamedot' in sites and not client:
-                    raise RuntimeError('원신맵스 대응 미확인 · 등록 보류')
-                ops=[]
-                if focus:
-                    state['notice']='시작점 등록 · 별도 보상 핀은 변경하지 않습니다.'
-                    if info.get('uncertain_reward'):state['notice']='시작점 등록 · 독립 상자 보상 미확인'
-                    if not focus[0] and not pair:raise RuntimeError('이 시작점은 원신맵스에만 있습니다.')
-                elif not target['link_starts'] and (info.get('starts') or info.get('game_starts')):
-                    state['notice']='시작점은 별도 등록이 필요합니다.'
-                if client and (not multi or pair['last']):
-                    ids=info.get('starts',[]) if target['link_starts'] else []
-                    main=not info.get('representative') or target['link_starts']
-                    if focus:
-                        main=focus[0]==oid
-                        ids=[focus[0]] if focus[0] and not main else []
-                    if main and oid not in marked:ops.append(dict(site='official',id=oid))
-                    for i in ids:
-                        if i not in by_id or not (reward_for(by_id[i]) or {}).get('support'):
-                            raise RuntimeError('공식맵 시작점 정보 변경 · 등록 보류')
-                        if i not in marked:ops.append(dict(site='official',id=i,start=True))
-                if pair:
-                    for n,r in enumerate([pair]+pair.get('starts',[])):
-                        if n and not target['link_starts']:continue
-                        if focus and r['point']!=focus[1]:continue
-                        if not r['b']:ops.append(dict(site='gamedot',pin=r['pin'],point=r['point'],start=bool(n)))
-                if not ops:
-                    if info.get('representative') and not target['link_starts'] and not pair:
-                        raise RuntimeError('공식맵에는 시작점만 있습니다. 시작점 함께 마킹을 켜세요.')
-                    continue
-                # The shared completion flag must follow verification of the last chest.
-                if multi:ops.sort(key=lambda o:o['site']=='official')
-                if pair:
-                    primary=next(r for r in [pair]+pair.get('starts',[]) if not focus or r['point']==focus[1])
-                    state['game_pin']=dict(pin=primary['pin'],point=primary['point'])
-                    state['game_preexisting']=primary['b']
-                elif 'gamedot' in sites and not focus:
-                    state['notice']='원신맵스 대응 미확인 · 공식맵만 저장'
-                if multi and not pair['last'] and client:
-                    state['notice']='공식맵 공통 핀은 마지막 상자에서 등록'
-                if info.get('arrival_estimate') and not focus:state['notice']='사진·설명으로 추정한 도착지'
-                if link.get('basis')=='묶음 내 상대 배치 추정':
-                    state['estimate']=True
-                state.update(target=target,operations=ops,confirmed_maps=[],status='sending',reason='보상 저장 확인 중')
+
+        for target,link in choices:
+            oid=target['id']
+            if not locked and oid in held-prior:raise RuntimeError('같은 보상 등록 대기 중')
+            info=link.get('location',{})
+            focus=target.get('start_pin')
+            target['link_starts']=bool(focus) or state.get('link_starts',True)
+            multi='member' in target
+            if multi and 'gamedot' not in sites:
+                raise RuntimeError('공통 핀의 개별 수집 확인에는 원신맵스가 필요합니다.')
+            if not locked:
+                state.update(target=target,operations=[],confirmed_maps=[],pending_maps=list(sites))
+                if 'gamedot' in sites and record['kind']=='chest':
+                    state['expected_game']=reward_signature([link.get('server'),link.get('point'),link.get('bundle'),info.get('game_starts')])
+                state.pop('notice',None)
+                state.pop('estimate',None)
+            ops=state['operations']
+            done=state['confirmed_maps']
+            pending=state.setdefault('pending_maps',[s for s in sites if s not in done])
+            errors=state.setdefault('site_errors',{})
+            if focus:
+                state['notice']='시작점 등록 · 별도 보상 핀은 변경하지 않습니다.'
+                if info.get('uncertain_reward'):state['notice']='시작점 등록 · 독립 상자 보상 미확인'
+            elif not target['link_starts'] and (info.get('starts') or info.get('game_starts')):
+                state['notice']='시작점은 별도 등록이 필요합니다.'
+            if info.get('arrival_estimate') and not focus:state['notice']='사진·설명으로 추정한 도착지'
+            if link.get('basis')=='묶음 내 상대 배치 추정':state['estimate']=True
+            game_supported=(record['kind']=='oculus' or link.get('status')=='연결' or multi) and (not focus or focus[1])
+            if 'gamedot' in pending and not game_supported:
+                if locked or 'official' not in sites:raise RuntimeError('원신맵스 대응 미확인 · 등록 보류')
+                pending.remove('gamedot')
+                state['notice']='원신맵스 대응 미확인 · 공식맵만 저장'
+            state.update(status='sending',reason='보상 저장 확인 중')
+            save()  # Both routes must use exactly this target, even after a crash.
+            retryable=set()
+            server_wait={}
+            group=None
+
+            async def apply(site):
+                nonlocal group
+                if site not in self.enabled():
+                    retryable.add(site)
+                    errors[site]='지도 OFF'
+                    return
+                if (not locked or self.automatic) and self.server_retry.get(site,0)>time.time():
+                    retryable.add(site)
+                    errors[site]='서버 복구 대기'
+                    server_wait[site]=self.server_retry[site]-time.time()
+                    return
+                own=[o for o in ops if o['site']==site]
+                verified_until=0
+                try:
+                    if site=='official':
+                        if multi:
+                            if 'gamedot' in pending:
+                                errors[site]='공통 핀 · 원신맵스 확인 대기'
+                                if 'gamedot' in retryable:retryable.add(site)
+                                return
+                            if group is None or (group['last'] and not group['b']):
+                                group=await self.game_pair(target)
+                            if not group['last']:
+                                state['notice']='공식맵 공통 핀은 마지막 상자에서 등록'
+                                pending.remove(site)
+                                errors.pop(site,None)
+                                save()
+                                return
+                            if not group['b']:raise RuntimeError('개별 상자 수집 상태 확인 필요')
+                        self.progress('티바트 공식맵 · 등록 상태 확인 중')
+                        await self.open()
+                        client=OfficialMap(self.page,mid)
+                        marked=await client.read()
+                        ids=info.get('starts',[]) if target['link_starts'] else []
+                        main=not info.get('representative') or target['link_starts']
+                        if focus:
+                            main=focus[0]==oid
+                            ids=[focus[0]] if focus[0] and not main else []
+                        if not main and not ids and 'gamedot' not in sites:
+                            raise RuntimeError('등록할 공식맵 시작점이 없습니다.')
+                        for i in ids:
+                            if i not in by_id or not (reward_for(by_id[i]) or {}).get('support'):
+                                raise RuntimeError('공식맵 시작점 정보 변경 · 등록 보류')
+                        valid=([oid] if main else [])+list(ids)
+                        if any(o['id'] not in valid for o in own):raise RuntimeError('고정된 시작점이 변경되었습니다.')
+                        if not own:
+                            own=[dict(site=site,id=i,start=i!=oid) for i in valid if i not in marked]
+                            ops.extend(own)
+                        client.initial_marks=(time.monotonic(),marked)
+                    else:
+                        expected=state.get('expected_game')
+                        if expected and expected!=reward_signature([link.get('server'),link.get('point'),link.get('bundle'),info.get('game_starts')]):
+                            raise RuntimeError('원신맵스 대응이 변경되어 재시도를 중단했습니다.')
+                        verified_until=time.monotonic()+2
+                        pair=await self.game_pair(target)
+                        if multi:group=pair
+                        refs=[r for n,r in enumerate([pair]+pair.get('starts',[]))
+                              if (not n or target['link_starts']) and (not focus or r['point']==focus[1])]
+                        valid={(v['pin'],v['point']) for v in refs}
+                        if not refs or any((o['pin'],o['point']) not in valid for o in own):
+                            raise RuntimeError('보상 대응이 변경되어 등록을 중단했습니다.')
+                        ref=dict(pin=refs[0]['pin'],point=refs[0]['point'])
+                        if state.get('game_pin',ref)!=ref:raise RuntimeError('원신맵스 대상이 변경되었습니다.')
+                        state['game_pin']=ref
+                        state.setdefault('game_preexisting',refs[0]['b'])
+                        if not own:
+                            own=[dict(site=site,pin=r['pin'],point=r['point'],start=r is not pair)
+                                 for r in refs if not r['b']]
+                            ops.extend(own)
+                        else:
+                            verified_until=0
+                    for op in own:
+                        if op.get('done'):continue
+                        if site not in self.enabled():
+                            retryable.add(site)
+                            errors[site]='지도 OFF'
+                            return
+                        self.progress(MAP_NAMES[site]+' · 저장 및 서버 확인 중')
+                        retry=op.get('attempted',False)
+                        op['attempted']=True
+                        save()
+                        if site=='official':
+                            outcome=await client.set_mark(op['id'],True) if op['id'] not in marked else {'changed':False}
+                            changed=outcome.get('changed') if isinstance(outcome,dict) else None
+                        else:
+                            changed=await self.set_game(dict(target=target,game_pin=op,verified_until=verified_until),True)
+                        if changed is False and not retry:op['preexisting']=True
+                        op['done']=True
+                        state.setdefault('marked_at',datetime.now(timezone.utc).isoformat())
+                        save()
+                except Exception as exc:
+                    reason=str(exc)
+                    if 'retcode=-2004' in reason:reason='티바트 공식맵 로그인이 필요합니다.'
+                    if isinstance(exc,PlaywrightError):reason='Chrome 연결 중단'
+                    server_wait[site]=getattr(exc,'retry_after',0)
+                    errors[site]=reason or type(exc).__name__
+                    if 'retcode=-2004' not in reason and (isinstance(exc,(TimeoutError,ConnectionError,PlaywrightError)) or any(
+                        word in reason for word in ('HTTP 5','HTTP 408','HTTP 429','응답 확인 실패','저장 확인 실패','could not be confirmed','서버 오류'))):
+                        retryable.add(site)
+                    return
+                self.server_retry.pop(site,None)
+                if own and site not in done:done.append(site)
+                pending.remove(site)
+                errors.pop(site,None)
                 save()
-                break
+
+            active=[s for s in pending if not self.automatic or s in state.get('retry_maps',pending)]
+            if multi:
+                for site in ('gamedot','official'):
+                    if site in active:await apply(site)
             else:
-                raise RuntimeError('이미 마킹되었습니다' if choices[0][0]['id'] in prior else '이미 마킹되었을수 있습니다')
-        target=state['target']
-        if target['map']!=mid or target['kind']!='chest' or not 0<=target['distance']<=maximum:
-            raise RuntimeError('고정된 대상이 현재 등록 조건과 다릅니다.')
-        current=by_id.get(target['id'])
-        if not current or any(current[k]!=target[k] for k in ('x','y','label_id','underground')):
-            raise RuntimeError('고정된 보상 핀 정보가 변경되었습니다.')
-        if resume and any(o['site']=='gamedot' and not o.get('done') for o in state['operations']):
-            pair=await self.game_pair(target)
-            valid={(v['pin'],v['point']) for v in [pair]+pair.get('starts',[])}
-            if any(o['site']=='gamedot' and (o['pin'],o['point']) not in valid for o in state['operations']):
-                raise RuntimeError('보상 대응이 변경되어 재시도를 중단했습니다.')
-        for op in state['operations']:
-            if op.get('done'):continue
-            site=op['site']
-            if site not in self.enabled():raise RuntimeError(MAP_NAMES[site]+'가 꺼져 있습니다.')
-            if site=='official' and 'member' in target:
-                if 'gamedot' not in self.enabled():raise RuntimeError('공통 핀 처리 전 원신맵스 확인이 필요합니다.')
-                group=await self.game_pair(target)
-                if not group['last'] or not group['b']:raise RuntimeError('개별 상자 수집 상태 확인 필요')
-            retry=op.get('attempted',False)
-            op['attempted']=True
+                results=await asyncio.gather(*(apply(site) for site in active),return_exceptions=True)
+                for result in results:
+                    if isinstance(result,BaseException):raise result
+            if pending:
+                state['status']='unregistered'
+                saved=' · '.join(MAP_NAMES[s] for s in done)
+                state['reason']=(saved+' 완료 · ' if saved else '')+' · '.join(
+                    MAP_NAMES[s]+' 대기 ('+errors.get(s,'상태 확인 필요')+')' for s in pending)
+                if retryable:
+                    count=state.get('retry_count',0)
+                    delay=min(300,15*2**min(5,count))
+                    delay=max(delay,max(server_wait.values(),default=0))
+                    due=time.time()+delay+random.uniform(0,min(5,delay*.1))
+                    for failed in retryable:
+                        if errors[failed] not in ('지도 OFF','서버 복구 대기','공통 핀 · 원신맵스 확인 대기'):
+                            self.server_retry[failed]=due
+                    state.update(retry_at=due,retry_count=count+1,retry_maps=sorted(retryable))
+                else:state.pop('retry_at',None)
+                save()
+                return state
+            if not ops and not locked:
+                for key in ('game_pin','game_preexisting','target','operations','pending_maps'):
+                    state.pop(key,None)
+                continue
+            for key in ('retry_at','retry_count','retry_maps','site_errors','pending_maps'):state.pop(key,None)
+            state.update(status='marked',reason=(' · '.join(MAP_NAMES[s] for s in done)+' 저장 확인') if done else '이미 등록된 핀 확인',
+                         marked_at=state.get('marked_at') or datetime.now(timezone.utc).isoformat())
             save()
-            if site=='official':
-                if op.get('start') and not (reward_for(by_id.get(op['id'],{})) or {}).get('support'):
-                    raise RuntimeError('고정된 시작점이 변경되었습니다.')
-                outcome=await client.set_mark(op['id'],True) if op['id'] not in marked else {'changed':False}
-                changed=outcome.get('changed') if isinstance(outcome,dict) else None
-            else:
-                changed=await self.set_game(dict(target=target,game_pin=op),True)
-            if changed is False and not retry:op['preexisting']=True
-            op['done']=True
-            if all(o.get('done') for o in state['operations'] if o['site']==site):
-                state['confirmed_maps'].append(site)
-            save()
-        state.update(status='marked',reason=' · '.join(MAP_NAMES[s] for s in state['confirmed_maps'])+' 저장 확인',
-                     marked_at=datetime.now(timezone.utc).isoformat())
-        save()
-        return state
+            return state
+        raise RuntimeError('이미 마킹되었습니다' if choices[0][0]['id'] in prior else '이미 마킹되었을수 있습니다')
 
     async def register(self, file, read_record, write_record, reserved, registered=None):
         record=read_record(file)
@@ -1063,15 +1271,17 @@ class RegistrationSession:
             kind=record['kind']
             maximum=float(state['max_distance'])
             sites=state.setdefault('destinations',['official'])
+            target=state.get('target')
+            if (sites and set(sites)<=set(MAP_NAMES) and 'search_basis' in state
+                    and kind in ('oculus','chest','mora') and (target is None or 'operations' in state)):
+                return await self.register_reward(file,record,write_record,reserved,registered)
             if not sites or not (set(sites)-set(state.get('confirmed_maps',[])))<=set(self.enabled()):
                 raise RuntimeError('캡처할 때 선택한 지도가 꺼져 있습니다. 설정을 확인하세요.')
             client=None
             if 'official' in sites and 'official' not in state.get('confirmed_maps',[]):
+                self.progress('티바트 공식맵 · 연결 확인 중')
                 await self.open()
                 client=OfficialMap(self.page,int(location['map']))
-            target=state.get('target')
-            if kind=='chest' and 'search_basis' in state and (target is None or 'operations' in state):
-                return await self.register_reward(file,record,write_record,reserved,registered,client)
             if target is None:
                 marked=await client.read() if client else set()
                 points=await self.points(int(location['map']))
@@ -1123,6 +1333,9 @@ class RegistrationSession:
                          marked_at=datetime.now(timezone.utc).isoformat())
         except Exception as exc:
             saved=' · '.join(MAP_NAMES[s] for s in state.get('confirmed_maps',[]))
+            state.pop('retry_at',None)
+            if 'retcode=-2004' in str(exc):exc=RuntimeError('티바트 공식맵 로그인이 필요합니다.')
+            if isinstance(exc,PlaywrightError):exc=RuntimeError('지도 연결 중단 · 로그인 창을 닫고 같은 캡처를 재시도하세요.')
             state.update(status='unregistered',reason=(saved+' 저장됨 · ' if saved else '')+str(exc))
         write_record(file,{'registration':state})
         return state
@@ -1135,6 +1348,7 @@ class RegistrationSession:
             write_record(file,{'register_requested':False,'queue_state':'held'})
             return state
         state['action']='unmark'
+        for key in ('retry_at','retry_maps','retry_count','pending_maps','site_errors'):state.pop(key,None)
         try:
             target=state['target']
             if record.get('kind')!=target['kind'] or int(target['map'])<=0 or int(target['id'])<=0:
@@ -1219,27 +1433,19 @@ class OfficialMap:
         params = {"map_id": self.map_id, "app_sn": "ys_obc", "lang": "ko-kr"}
         if point is not None:
             params["point_id"] = point
-        return await self.page.evaluate("""async ({url, params, write}) => {
-            const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 20000);
-            try {
-                const options = {credentials:'include', cache:'no-store', signal:controller.signal};
-                if (write) {
-                    options.method='POST';
-                    options.headers={'Content-Type':'application/json'};
-                    options.body=JSON.stringify(params);
-                } else { url += '?' + new URLSearchParams(params); }
-                const response=await fetch(url, options);
-                if (!response.ok) throw Error('HTTP '+response.status);
-                return await response.json();
-            } finally {clearTimeout(timeout);}
-        }""", {"url": API + action, "params": params, "write": point is not None})
+        url=API+action
+        if point is None:
+            from urllib.parse import urlencode
+            url+='?'+urlencode(params)
+        return await map_request(self.page,'official',url,params if point is not None else None)
 
     async def read(self):
         return point_ids(await self.request("mark_map_point_list"))
 
     async def set_mark(self, point, desired):
-        current = await self.read()
+        first=getattr(self,'initial_marks',None)
+        self.initial_marks=None
+        current=first[1] if first and time.monotonic()-first[0]<2 else await self.read()
         if (point in current) == desired:
             return {"changed": False, "confirmed": desired}
         action = "add_mark_map_point" if desired else "new_del_mark_map_point"
@@ -1251,13 +1457,15 @@ class OfficialMap:
             # An unanswered POST may have succeeded. Read the same ID before any
             # future retry; never select a replacement marker.
             outcome = {"transport_error": str(exc)}
-        for attempt in range(6):
+        if outcome.get('retcode')==-2004:
+            raise RuntimeError('티바트 공식맵 로그인 필요 · Write could not be confirmed (retcode=-2004)')
+        for attempt in range(4):
             try:
                 if (point in await self.read()) == desired:
                     return {"changed": True, "confirmed": desired, "reply": outcome}
-            except Exception:
-                pass
-            await asyncio.sleep(1 + attempt / 2)
+            except Exception as exc:
+                if 'retcode=-2004' in str(exc) or attempt==3:raise
+            if attempt<3:await asyncio.sleep((.35,1,2)[attempt])
         raise RuntimeError(f"Write could not be confirmed for point {point}: {outcome}")
 
     async def scene(self):

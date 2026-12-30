@@ -19,7 +19,6 @@ import math
 from contextlib import nullcontext
 from functools import lru_cache
 import winsound
-import random
 import wave
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -35,8 +34,21 @@ from official_mark import SYNC_SCOPES, sync_maps, reward_for, MAP_NAMES, enabled
 from official_mark import RegistrationSession, OfficialMap, collectible_place, collectible_name, map_place_labels
 
 ROOT = Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parent
-APP_VERSION = '0.2.0-rc26'
+APP_VERSION = '0.2.0-rc30'
 PATCH_NOTES = (
+    '2026-12-30 · v0.2.0-rc30\n'
+    '• 지도별 연결 상태와 등록 여부를 한 화면에서 확인하세요.\n'
+    '• 시작점과 보상 맞추기, 지도 간 전송을 분리했습니다.\n'
+    '• 서버가 혼잡하면 중복 요청을 줄이고 해당 지도만 자동 재시도합니다.\n\n'
+    '2026-12-30 · v0.2.0-rc29\n'
+    '• 양쪽 지도에 독립적으로 등록하고 서버 오류가 난 지도만 자동 재시도합니다.\n'
+    '• 대상과 성공 기록을 유지합니다. 보관하거나 지도를 끄면 자동 등록을 멈춥니다.\n\n'
+    '2026-12-30 · v0.2.0-rc28\n'
+    '• 원신맵스 HTTP 500 발생 시 조회만 두 번 더 시도합니다. 저장 응답이 끊기면 같은 핀의 상태를 확인합니다.\n\n'
+    '2026-12-28 · v0.2.0-rc27\n'
+    '• 지도 열기와 로그인을 분리했습니다. 지도 창을 열어 두고도 등록할 수 있습니다.\n'
+    '• 앱 전용 Chrome에서 로그인한 뒤 창을 닫으면 지도별로 연결을 확인합니다.\n'
+    '• 인증과 핀 조회를 가볍게 처리하고 응답이 끊기면 저장 여부를 다시 확인합니다.\n\n'
     '2026-12-24 · v0.2.0-rc26\n'
     '• 시작점도 인식을 켜면 시작점에서 해당 핀을 따로 등록할 수 있습니다.\n'
     '• 시작점 ↔ 보상 비교로 켜진 지도별 누락 기록을 확인하고 추가하세요.\n\n'
@@ -57,9 +69,7 @@ PATCH_NOTES = (
     '• 설정에서 지도별 로그인 상태와 단축키 등록 대상을 확인하고 화살표로 기록을 옮길 수 있습니다.\n'
     '• 원본에서 전체 지도·미니맵과 조작 UI를 판별한 뒤, 실패할 때만 축척을 바꿔 최대 3회 찾습니다.\n'
     '• 사진과 설명으로 상자 연결을 보완했습니다. 지도 동기화의 핀 대조표에서 연결·보조·미확정 내역을 확인하세요.\n'
-    '• 상자 보상별로 게임닷 기록을 비교하고, 보조 핀과 중복을 제외해 원석을 추정합니다.\n'
     '• 공식 지도와 게임닷의 상자·신의 눈 수집 기록 비교, 합치기, 선택 덮어쓰기를 추가했습니다.\n'
-    '• 지역·구역·상자별 예상 원석과 원석순 정렬을 추가했습니다.\n'
     '• 남은 수집품에서 공식 지도에 미등록된 상자와 신의 눈이 많은 구역을 확인할 수 있습니다.\n'
     '• 정밀 특징점 색인은 필요할 때 로드하고, 지상 인식 뒤 진단용 반복 매칭을 줄였습니다.\n'
     '• 저사양 모드를 추가했습니다: 전체 지도 전용·지도 인식 스레드 제한·자동 등록 브라우저 정리.\n'
@@ -87,10 +97,6 @@ CAPTURE_DELAY = .300
 SETTINGS = ROOT/'capture-settings.json'
 SOUNDS = ROOT/'sounds'
 MAP_OVERLAY_TEMPLATES = ROOT/'map-overlay-templates.npz'
-VOICE_CHARACTERS = {'klee':'클레','nahida':'나히다','kachina':'카치나','furina':'푸리나',
-    'linnea':'린네아','noelle':'노엘','sucrose':'설탕','diona':'디오나','yae':'야에 미코',
-    'raiden':'라이덴 쇼군','ayaka':'아야카','vesna':'베스나','citlali':'시틀라리',
-    'columbina':'콜롬비나','sandrone':'산드로네','ganyu':'감우','collei':'콜레이'}
 KINDS = {0x30: ('oculus', '신의 눈'), 0xBD: ('chest', '상자'), 0xBB: ('mora', '기타')}
 KEY_OPTIONS = {'0':0x30,'-':0xBD,'=':0xBB,**{str(i):0x30+i for i in range(1,10)},
                **{chr(i):i for i in range(65,91)},**{f'F{i}':0x6F+i for i in range(1,13)},
@@ -124,7 +130,7 @@ def audio_volume(value):
 
 
 def clip_volume(settings,clip):
-    key='capture_volume' if clip['file'].startswith('capture/') else 'voice_volume'
+    key='alert_volume' if clip.get('alert') else 'capture_volume'
     return audio_volume(settings.get(key,settings.get('sound_volume',100)))
 
 
@@ -141,16 +147,8 @@ def scale_wav(source,destination,volume):
 
 def select_sound(bank,settings,kind):
     if not settings.get('sound_enabled',True): return None
-    if kind=='saved':
-        return next((c for c in bank.get('capture',[]) if c['id']==settings.get('capture_sound','shutter')),None)
-    if kind=='error':
-        clips=bank.get('failure',[])
-        return random.choice(clips) if clips else None
-    if kind=='registered':
-        enabled=settings.get('voice_characters',{})
-        choices=[v['clips'] for key,v in bank.get('success',{}).items() if enabled.get(key,True) and v.get('clips')]
-        return random.choice(random.choice(choices)) if choices else None
-    return None
+    key={'saved':settings.get('capture_sound','shutter'),'registered':'bell','error':'double'}.get(kind)
+    return next((dict(c,alert=kind!='saved') for c in bank.get('capture',[]) if c['id']==key),None)
 
 
 def tonemap_hdr(data, exposure_percent=60.0, hdr=True, inverse=False, white_nits=None):
@@ -231,90 +229,25 @@ DISTRIBUTION_MAPS={'티바트':2,'연하궁':7,'층암거연·지하 광갱':9,'
 REGION_NAMES={1:'몬드',2:'리월',3:'이나즈마',4:'수메르',8:'폰타인',11:'나타',13:'노드크라이',16:'스네즈나야'}
 
 
-def estimate_chests(points,places):
-    # Use the full catalogue so collecting a chest cannot change another pin's value.
-    special=[(name,b) for name,b in places if name in {
-        '드래곤 스파인','바람맞이 산','고운각','리사교','층암거연','내흠산','침옥 협곡·남릉','침옥 협곡·상곡','츠루미'}]
-    samples={}
-    pending=[]
-    result=[]
-    by_id={p['id']:p for p in points if 'id' in p}
+def collectible_points(points):
     grouped={p['id']:reward_for(p) for p in points if p['kind']=='chest' and 'id' in p}
-    for source in points:
-        if source['kind'] not in ('chest','oculus'):continue
-        p=dict(source,gems=0,basis='집계 제외')
-        result.append(p)
-        if p['kind']!='chest':continue
-        reward=grouped.get(p.get('id'))
-        if reward and reward.get('alternate') and not grouped.get(reward['alternate']):
-            reward=None
-        info=(reward or {}).get('location',{})
-        if info.get('arrival'):
-            p['x'],p['y']=info['xy']
+    result=[]
+    for point in points:
+        if point['kind'] not in ('chest','oculus'):continue
+        p=dict(point)
+        reward=grouped.get(p.get('id')) or {}
+        if reward.get('alternate') and not grouped.get(reward['alternate']):reward={}
+        info=reward.get('location',{})
+        if info.get('no_reward') or reward.get('support'):continue
+        if info.get('arrival'):p['x'],p['y']=info['xy']
         if info.get('representative'):p['required_starts']=info['starts']
-        if info.get('no_reward') or (reward and reward.get('support')):
-            result.pop()
-            continue
-        if reward and 'bundle' in reward:
-            group=reward['bundle']
-            if not all((grouped.get(i) or {}).get('bundle') is group for i,_ in group['official']):
-                reward=None
-        if reward and reward.get('moved_from') and grouped.get(reward['moved_from']):
-            p['moved_from']=reward['moved_from']
-        linked=reward and reward.get('status')=='연결'
-        label=reward['grade'] if linked else p['label_id']
-        if reward and 'described' in reward:
-            label=reward['described']
-            p['reward_grade']=label
-        if linked:p['reward_grade']=label
-        area=p.get('area_id')
-        zones={name for name,(x,y,u,v) in special if min(x,u)<=p['x']<=max(x,u) and min(y,v)<=p['y']<=max(y,v)}
-        low=p['map']==2 and area in (1,2) and not zones
-        key=(p['map'],area,low)
-        if reward and 'bundle' in reward:
-            group=reward['bundle']
-            table={17:0,44:2,45:5,46:10} if low else {17:2,44:5,45:10,46:10}
-            table[269]=0 if '츠루미' in zones else 5
+        if reward.get('moved_from') and grouped.get(reward['moved_from']):p['moved_from']=reward['moved_from']
+        group=reward.get('bundle')
+        if group and all((grouped.get(i) or {}).get('bundle') is group for i,_ in group['official']):
             ids=sorted(i for i,_ in group['official'])
-            grades=[v[3] for v in group['members']]
-            # Preserve known individual grades when only a subset is marked.
-            if len(grades)==len(ids):
-                explicit={i:by_id[i]['label_id'] for i in ids if by_id[i]['label_id'] in table}
-                if p['id'] in explicit:
-                    p.update(gems=table[explicit[p['id']]],basis=group['reason']+' · 공식 등급',reward_count=1)
-                    continue
-                for i,grade in explicit.items():
-                    grades.remove(grade)
-                    ids.remove(i)
-            size=len(ids)
-            position=ids.index(p['id'])
-            units,remainder=divmod(sum(table[v] for v in grades)*10,size)
-            count,extra=divmod(len(grades),size)
-            p.update(gems=(units+(position<remainder))/10,basis=group['reason']+(' · 묶음 균등 추정' if size>1 else ''),
-                     reward_count=count+int(position<extra))
-            continue
-        if p['label_id'] in (8,9,212,411,509,577,703,835,806) or '지령 감실' in p.get('label_name',''):
-            p.update(gems=80 if p['label_id'] in (577,703,835,806) or area in (11,13,16) else 40,basis='월령 감실' if p['label_id']==806 else '지령 감실 상자')
-        elif label==269:
-            p.update(gems=0 if '츠루미' in zones else 5,basis='츠루미 신묘' if '츠루미' in zones else '신묘')
-        elif label in (17,44,45,46):
-            table={17:0,44:2,45:5,46:10} if low else {17:2,44:5,45:10,46:10}
-            p.update(gems=table[label],basis='몬드·리월 일반 구역' if low else '일반 등급표')
-            if p['label_id'] in (17,44,45):samples.setdefault(key,[]).append(p['gems'])
-        elif label==547:
-            p.update(gems=0,basis='지방 전설 · 상자 미확인')
-        else:pending.append((p,key))
-        if reward and 'described' in reward:
-            p['basis']=collectible_name(dict(kind='chest',label_id=label))+' · 공식 설명 추정'
-        if linked:
-            p['basis']=collectible_name(dict(kind='chest',label_id=label))+' · '+p['basis']+' · '+reward['basis']
-    for p,key in pending:
-        sample=samples.get(key)
-        if sample:p.update(gems=round(sum(sample)/len(sample),1),basis=f'등급 미상 · 지역 표본 {len(sample)}개 평균')
-        else:p.update(gems=2 if key[-1] else 5,basis='표본 없음 · 정교 1개 가정')
-    for p in result:
-        if p['label_id'] in (18,148,205) and 'reward_grade' not in p:
-            p.update(solo=p['gems'],gems=0,basis='선령 · 단독 보상 미확인')
+            count,extra=divmod(len(group['members']),len(ids))
+            p['reward_count']=count+int(ids.index(p['id'])<extra)
+        result.append(p)
     return result
 
 
@@ -1331,11 +1264,13 @@ class App:
         (ROOT/'inspection').mkdir(exist_ok=True)
         self.ui = tk.Tk()
         self.ui.title(f'원신 수집품 캡처 · v{APP_VERSION}')
-        self.ui.geometry('980x650')
+        self.ui.geometry('980x620')
+        self.ui.minsize(880,544)
         self.messages, self.capture_jobs, self.recognize_jobs = queue.Queue(), queue.Queue(), queue.Queue()
         self.stop = threading.Event()
         self.closing = False
         self.active = set()
+        self.retry_due={}
         self.lock = threading.Lock()
         self.storage_lock = threading.Lock()
         self.worker_closed=threading.Event()
@@ -1362,11 +1297,10 @@ class App:
         self.settings.setdefault('low_resource_mode',False)
         self.settings.setdefault('sound_enabled',True)
         self.settings.setdefault('sound_volume',100.0)
-        self.settings.setdefault('voice_volume',self.settings['sound_volume'])
+        self.settings.setdefault('alert_volume',self.settings['sound_volume'])
         self.settings.setdefault('capture_volume',self.settings['sound_volume'])
         self.settings.setdefault('capture_delay_ms',300.0)
         self.settings.setdefault('capture_sound','shutter')
-        self.settings.setdefault('voice_characters',{key:True for key in VOICE_CHARACTERS})
         capture_delay(self.settings)
         manifest=SOUNDS/'manifest.json'
         self.sound_bank=json.loads(manifest.read_text(encoding='utf8')) if manifest.exists() else {}
@@ -1375,53 +1309,115 @@ class App:
         if not math.isfinite(self.max_distance) or self.max_distance<=0:
             raise ValueError('설정 파일의 거리 제한이 잘못됐습니다.')
         self.key_text=tk.StringVar()
-        self.update_key_text()
-        ttk.Label(self.ui,textvariable=self.key_text,font=('',16)).pack(pady=12)
-        ttk.Label(self.ui, text='캡처 → 위치 인식 → 같은 종류의 가까운 미획득 항목 1개 등록\n지상/지하 구분 · 지하 세부 층 무시 · 실패 시 보관·알림').pack()
-        self.status = tk.StringVar(value='시작 중…')
-        ttk.Label(self.ui, textvariable=self.status, wraplength=920).pack(pady=10)
+        self.status=tk.StringVar(value='시작 중…')
         self.toast=StatusToast(self.ui)
-        row = ttk.Frame(self.ui)
-        row.pack()
-        ttk.Label(row,text='거리 제한(약 m)').pack(side='left')
+        style=ttk.Style(self.ui)
+        style.theme_use('clam')
+        navy='#192e46';teal='#096959';ink='#203348';muted='#52657a';bg='#eff3f7'
+        font=('Malgun Gothic',10)
+        self.ui.configure(bg=bg)
+        style.configure('.',font=font,background=bg,foreground=ink)
+        style.configure('TButton',padding=(10,6),background='white',bordercolor='#ccd7e0',lightcolor='white',darkcolor='white')
+        style.map('TButton',background=[('active','#dfe9ef')],foreground=[('disabled','#8896a7')])
+        style.configure('Primary.TButton',background=teal,foreground='white',lightcolor=teal,darkcolor=teal,bordercolor=teal)
+        style.map('Primary.TButton',background=[('disabled','#dce3e9'),('active','#085349')],foreground=[('disabled','#6b7c8f')])
+        style.configure('Treeview',rowheight=32,background='white',fieldbackground='white',borderwidth=0)
+        style.configure('Treeview.Heading',font=('Malgun Gothic',10,'bold'),padding=7,background='#e4ebf1',relief='flat')
+        style.map('Treeview',background=[('selected','#cdeee8')],foreground=[('selected','#10463f')])
+        style.configure('TNotebook.Tab',padding=(16,6))
+        style.map('TNotebook.Tab',background=[('selected','white')],foreground=[('selected',teal)])
+        banner=tk.Frame(self.ui,bg=navy,padx=22,pady=13)
+        banner.pack(fill='x')
+        tk.Label(banner,text='원신 수집품 마킹',font=('Malgun Gothic',16,'bold'),fg='white',bg=navy).pack(side='left')
+        tk.Label(banner,text='v'+APP_VERSION,bg=navy,fg='#b0cedf',font=font).pack(side='left',padx=14)
+        for name,command in [('설정 · 등록처',self.binding_menu),('패치노트',self.show_patch_notes)]:
+            ttk.Button(banner,text=name,command=command).pack(side='right',padx=3)
+        body=ttk.Frame(self.ui,padding=(20,12))
+        body.pack(fill='both',expand=True)
+        keys=tk.Frame(body,bg='white',padx=14,pady=10)
+        keys.pack(fill='x')
+        self.key_badges={}
+        for kind,title in KIND_NAMES.items():
+            key=tk.Label(keys,bg=navy,fg='white',font=('Consolas',12,'bold'),padx=10,pady=3)
+            key.pack(side='left')
+            self.key_badges[kind]=key
+            tk.Label(keys,text=title,bg='white',fg=ink,font=font).pack(side='left',padx=(6,24))
+        tk.Label(keys,text='Ctrl + 수집 키    최근 등록 해제',font=font,bg='white',fg=muted).pack(side='left')
         self.distance_text=tk.StringVar(value=f'{self.max_distance:g}')
-        ttk.Entry(row,textvariable=self.distance_text,width=6).pack(side='left')
+        tk.Label(keys,text='m',bg='white',font=font).pack(side='right')
+        ttk.Entry(keys,textvariable=self.distance_text,width=6,justify='center').pack(side='right',padx=6)
+        tk.Label(keys,text='탐색 반경',bg='white',font=font).pack(side='right')
         self.distance_text.trace_add('write',self.distance_changed)
-        ttk.Button(row, text='캡처 폴더', command=lambda: os.startfile(CAPTURES)).pack(side='left',padx=5)
-        ttk.Button(row,text='설정',command=self.binding_menu).pack(side='left',padx=5)
-        ttk.Button(row,text='지도 열기',command=lambda:self.recognize_jobs.put('login')).pack(side='left',padx=5)
-        ttk.Button(row,text='남은 수집품',command=self.show_remaining).pack(side='left',padx=5)
-        ttk.Button(row,text='지도 동기화',command=self.show_sync).pack(side='left',padx=3)
+        destinations=ttk.Frame(body)
+        destinations.pack(fill='x',pady=10)
+        self.site_labels={}
+        for i,(site,name) in enumerate(MAP_NAMES.items()):
+            destinations.columnconfigure(i,weight=1,uniform='site')
+            card=tk.Frame(destinations,bg='white',padx=14,pady=10)
+            card.grid(row=0,column=i,sticky='ew',padx=(0,5) if i==0 else (5,0))
+            tk.Label(card,text=name,font=('Malgun Gothic',11,'bold'),bg='white',fg=ink).pack(side='left')
+            flag=tk.Label(card,font=('Malgun Gothic',9,'bold'),padx=7,pady=3)
+            flag.pack(side='left',padx=10)
+            flag.configure(cursor='hand2')
+            flag.bind('<Button-1>',lambda _:self.binding_menu())
+            self.site_labels[site]=flag
+            tk.Label(card,textvariable=self.map_status[site],bg='white',fg=muted,font=font).pack(side='left')
+            ttk.Button(card,text='로그인',width=7,command=lambda s=site:self.recognize_jobs.put(('connections',[s],True))).pack(side='right')
+        self.update_key_text()
+        row=ttk.Frame(body)
+        row.pack(fill='x')
+        ttk.Button(row,text='지도 열기',style='Primary.TButton',command=lambda:self.recognize_jobs.put('view')).pack(side='left')
+        ttk.Button(row,text='시작점 ↔ 보상',command=lambda:self.show_sync('starts')).pack(side='left',padx=6)
+        ttk.Button(row,text='지도 간 전송',command=lambda:self.show_sync('merge')).pack(side='left')
+        ttk.Button(row,text='남은 수집품',command=self.show_remaining).pack(side='left',padx=6)
         self.map_update_button=ttk.Button(row,text='지도 업데이트',command=self.request_map_update)
-        self.map_update_button.pack(side='left',padx=5)
-        ttk.Button(row,text='패치노트',command=self.show_patch_notes).pack(side='left',padx=5)
-        queue_frame=ttk.LabelFrame(self.ui,text='미인식·미등록 큐 — 지도 판별 후 축척별 최대 3회 검색')
-        queue_frame.pack(fill='both',expand=True,padx=10,pady=10)
+        self.map_update_button.pack(side='right')
+        tk.Label(body,textvariable=self.status,anchor='w',justify='left',font=font,bg='#deeee9',fg='#15594d',
+                 wraplength=840,padx=12,pady=8).pack(fill='x',pady=10)
+        book=ttk.Notebook(body)
+        book.pack(fill='both',expand=True)
+        queue_frame=ttk.Frame(book,padding=9)
+        log_frame=ttk.Frame(book,padding=8)
+        book.add(queue_frame,text='등록 대기열')
+        book.add(log_frame,text='활동 기록')
+        self.log=tk.Text(log_frame,height=5,font=font,relief='flat',padx=10,pady=8,state='disabled')
+        self.log.pack(fill='both',expand=True)
         self.queue_view=tk.StringVar(value='대기')
-        view=ttk.Combobox(queue_frame,textvariable=self.queue_view,values=('대기','보관','전체'),state='readonly',width=10)
-        view.pack(anchor='w')
+        bar=ttk.Frame(queue_frame)
+        bar.pack(fill='x',pady=(0,8))
+        view=ttk.Combobox(bar,textvariable=self.queue_view,values=('대기','보관','전체'),state='readonly',width=8)
+        view.pack(side='left')
         view.bind('<<ComboboxSelected>>',lambda _:self.refresh_queue())
-        self.queue_tree=ttk.Treeview(queue_frame,columns=('kind','state','reason'),show='tree headings',selectmode='extended',height=10)
-        self.queue_tree.heading('#0',text='캡처 시각 / 파일')
-        self.queue_tree.column('#0',width=280)
-        for col,title,width in [('kind','종류',170),('state','상태',90),('reason','미등록 사유',300)]:
+        self.queue_count=tk.StringVar()
+        ttk.Label(bar,textvariable=self.queue_count,foreground=muted).pack(side='left',padx=12)
+        ttk.Button(bar,text='캡처 폴더',command=lambda:os.startfile(CAPTURES)).pack(side='right')
+        controls=ttk.Frame(queue_frame)
+        controls.pack(side='bottom',fill='x',pady=(8,0))
+        for action,label in [('retry','선택 재시도'),('held','보관'),('deleted','삭제')]:
+            ttk.Button(controls,text=label,command=lambda a=action:self.queue_action(a,False)).pack(side='left',padx=(0,5))
+        ttk.Button(controls,text='미리보기',command=self.preview_selected).pack(side='left')
+        bulk=ttk.Menubutton(controls,text='목록 전체 작업')
+        menu=tk.Menu(bulk,tearoff=False)
+        for action,label in [('retry','전체 재시도'),('held','전체 보관'),('deleted','전체 삭제')]:
+            menu.add_command(label=label,command=lambda a=action:self.queue_action(a,True))
+        bulk.configure(menu=menu)
+        bulk.pack(side='right')
+        self.queue_tree=ttk.Treeview(queue_frame,columns=('kind','state','reason'),show='tree headings',selectmode='extended',height=5)
+        self.queue_tree.heading('#0',text='캡처 시각')
+        self.queue_tree.column('#0',width=140,stretch=False,anchor='center')
+        for col,title,width in [('kind','수집품',145),('state','상태',100),('reason','처리 내역',410)]:
             self.queue_tree.heading(col,text=title)
-            self.queue_tree.column(col,width=width)
+            self.queue_tree.column(col,width=width,stretch=col=='reason',anchor='w' if col=='reason' else 'center')
         scroll=ttk.Scrollbar(queue_frame,orient='vertical',command=self.queue_tree.yview)
         self.queue_tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side='right',fill='y')
         self.queue_tree.pack(fill='both',expand=True)
-        controls=ttk.Frame(queue_frame)
-        controls.pack(fill='x',pady=5)
-        for all_items,prefix in [(False,'선택'),(True,'전체')]:
-            for action,label in [('retry','재시도'),('held','보관'),('deleted','삭제')]:
-                ttk.Button(controls,text=prefix+' '+label,command=lambda a=action,b=all_items:self.queue_action(a,b)).pack(side='left',padx=3)
-        ttk.Button(controls,text='미리보기',command=self.preview_selected).pack(side='right')
+        self.queue_tree.tag_configure('자동 대기',foreground='#814813',background='#fff5e4')
+        self.queue_tree.tag_configure('미인식',foreground='#424e64')
+        self.queue_tree.bind('<Double-1>',lambda e:self.preview_selected() if self.queue_tree.identify_row(e.y) else None)
         self.queue_dirty=True
-        self.log = tk.Text(self.ui, height=5, state='disabled')
-        self.log.pack(fill='both',expand=True,padx=10,pady=10)
         self.ui.protocol('WM_DELETE_WINDOW', self.close)
-        if not self.login_ready.is_set() and enabled_maps(self.settings):self.recognize_jobs.put('login')
+        if not self.login_ready.is_set() and enabled_maps(self.settings):self.recognize_jobs.put('setup')
         self.recognize_jobs.put(None)
         self.ui.after(3600000,self.schedule_cleanup)
         # Recover interrupted deletions once, rather than rereading all archive
@@ -1432,6 +1428,11 @@ class App:
                 if record.get('queue_state')=='deleted':
                     self.recognize_jobs.put(('delete',metadata_file.with_suffix('.png')))
                 elif record.get('registration',{}).get('status')!='marked' and record.get('register_requested'):
+                    state=record['registration']
+                    if state.get('retry_at') and record.get('queue_state')!='held' and not state.get('action'):
+                        self.retry_due[metadata_file.with_suffix('.png')]=(state['retry_at'],state['retry_maps'])
+                        continue
+                    if state.get('pending_maps'):continue
                     record['registration']['max_distance']=self.max_distance
                     atomic_json(metadata_file,record)
             except (ValueError,OSError) as exc:
@@ -1450,6 +1451,20 @@ class App:
                 return
             self.active.add(path)
         self.recognize_jobs.put(path)
+
+    def retry_ready(self):
+        # Use the existing UI tick and worker. No network polls while the queue is empty.
+        if self.stop.is_set() or not self.recognize_jobs.empty():return
+        now=time.time()
+        enabled=set(enabled_maps(self.settings))
+        with self.lock:
+            if self.active:return
+            for file,(due,sites) in self.retry_due.items():
+                if due<=now and enabled.intersection(sites):
+                    self.active.add(file)
+                    self.recognize_jobs.put(('retry_map',file))
+                    del self.retry_due[file]
+                    return
 
     def capture_worker(self):
         while True:
@@ -1507,8 +1522,10 @@ class App:
         loop=asyncio.new_event_loop()
         session=RegistrationSession()
         session.enabled=lambda:enabled_maps(getattr(self,'settings',{}))
+        session.progress=lambda text:self.messages.put(('setup_pending',text))
+        connected_sites=set()
         def check_sites(sites,visible=False,token=None):
-            manual=visible and 'gamedot' in sites
+            manual=visible
             if session.browser is None and chrome_profile_busy():
                 for site in sites:self.messages.put(('map_status',(site,'창 닫기 대기')))
                 self.messages.put(('setup_pending','앱 전용 Chrome에서 로그인을 마치고 해당 창을 모두 닫으세요. 닫으면 자동 확인합니다.'))
@@ -1518,6 +1535,7 @@ class App:
                         return
                 manual=visible=False
             if manual:
+                connected_sites.clear()
                 def progress(message):
                     self.messages.put(('setup_pending',message))
                     if token is not None:self.messages.put(('sync',(token,None,message)))
@@ -1525,6 +1543,7 @@ class App:
                 try:
                     loop.run_until_complete(session.login_in_chrome(sites,self.stop,progress))
                     if self.stop.is_set():session.login_abandoned=True
+                    sites=list(dict.fromkeys([*session.enabled(),*sites]))
                 except Exception:
                     for site in sites:self.messages.put(('map_status',(site,'확인 실패')))
                     raise
@@ -1533,38 +1552,46 @@ class App:
             for site in sites:
                 if self.stop.is_set():return
                 try:
-                    connected=loop.run_until_complete(session.check_connection(site,visible and not manual))
+                    self.messages.put(('map_status',(site,'확인 중…')))
+                    connected=loop.run_until_complete(session.check_connection(site,False))
                     status='연결됨' if connected else '미연결'
                 except Exception as exc:
                     status='미연결' if 'retcode=-2004' in str(exc) else '확인 실패'
+                    if '서버 혼잡' in str(exc):status='서버 혼잡'
+                    elif 'HTTP 500' in str(exc):status='서버 오류'
                     if status=='확인 실패':
                         self.messages.put(('info',MAP_NAMES[site]+' 연결 확인 오류 · '+type(exc).__name__))
                 self.messages.put(('map_status',(site,status)))
                 results.append(MAP_NAMES[site]+' '+status)
-                if visible and not manual and status!='연결됨':
-                    self.messages.put(('info',MAP_NAMES[site]+' 로그인 후 설정에서 연결 상태를 새로고침하세요.'))
-                if status=='연결됨' and site in session.enabled() and not self.login_ready.is_set():
-                    self.login_ready.set()
-                    self.messages.put(('setup_complete',MAP_NAMES[site]+' 로그인 확인 완료'))
+                if status=='연결됨':connected_sites.add(site)
+                else:connected_sites.discard(site)
+            selected=set(session.enabled())
+            if selected and selected<=connected_sites and not self.login_ready.is_set():
+                self.login_ready.set()
+                self.messages.put(('setup_complete','선택한 지도 로그인 확인 완료'))
+            elif selected-connected_sites:
+                self.login_ready.clear()
             message=' · '.join(results)
-            if manual or not visible:self.messages.put(('setup_pending',message))
+            if '미연결' in message:message+=' · 설정에서 미연결 지도에 로그인하세요.'
+            elif '서버 혼잡' in message:message+=' · 잠시 후 다시 확인하세요. 재로그인은 필요하지 않습니다.'
+            elif '서버 오류' in message:message+=' · HTTP 500 · 잠시 후 연결 상태를 새로고침하세요.'
+            elif '확인 실패' in message:message+=' · 네트워크와 Chrome 창을 확인한 뒤 새로고침하세요.'
+            self.messages.put(('setup_pending',message))
             return message
         try:
             if self.login_ready.is_set() and session.enabled() and not self.stop.is_set() and not getattr(self,'settings',{}).get('low_resource_mode',False):
                 self.messages.put(('info','선택한 지도 등록을 미리 준비하고 있습니다. 캡처는 대기열에 저장됩니다.'))
                 try:
-                    if 'official' in session.enabled():
-                        loop.run_until_complete(session.open())
-                        loop.run_until_complete(OfficialMap(session.page,2).read())
-                        self.messages.put(('map_status',('official','연결됨')))
-                    if 'gamedot' in session.enabled():check_sites(['gamedot'])
-                    loop.run_until_complete(session.points(2))
-                    self.messages.put(('info','수집품 목록 준비 완료'))
+                    check_sites(session.enabled())
+                    if connected_sites:loop.run_until_complete(session.points(2))
+                    if connected_sites:self.messages.put(('info','수집품 목록 준비 완료'))
                 except Exception as exc:
                     loop.run_until_complete(session.close())
                     self.messages.put(('info','지도 자동 준비 실패 — 등록할 때 다시 연결합니다: '+str(exc)))
             while True:
                 file=self.recognize_jobs.get()
+                session.automatic=isinstance(file,tuple) and file[0]=='retry_map'
+                if session.automatic:file=file[1]
                 try:
                     if isinstance(file,Path):
                         with self.lock:
@@ -1590,7 +1617,7 @@ class App:
                         else:
                             try:
                                 if mode=='login':
-                                    message=check_sites(['official','gamedot'],True,token)
+                                    message=check_sites(session.enabled() if spec=='starts' else ['official','gamedot'],True,token)
                                     self.messages.put(('sync',(token,[],message or '로그인 종료')))
                                     continue
                                 result=loop.run_until_complete(sync_maps(session,spec,mode,selected,cancel,
@@ -1612,7 +1639,7 @@ class App:
                                 points=loop.run_until_complete(session.game_remaining(map_id,points))
                             else:raise RuntimeError('설정에서 지도를 켜세요.')
                             places=map_place_labels(map_id) if map_id==2 else []
-                            groups=remaining_areas(estimate_chests(points,places),marked,map_id)
+                            groups=remaining_areas(collectible_points(points),marked,map_id)
                             names={}
                             if map_id!=2:
                                 try:places=map_place_labels(map_id)
@@ -1637,6 +1664,18 @@ class App:
                             self.messages.put(('map_done','지도 업데이트 완료 — 위치 인식 지도와 수집품 목록을 갱신했습니다.'))
                         except Exception as exc:
                             self.messages.put(('map_done','지도 업데이트 실패: '+str(exc)))
+                    elif file=='view':
+                        sites=session.enabled()
+                        if not sites:self.messages.put(('info','설정에서 등록할 지도를 켜세요.'))
+                        for site in sites:
+                            try:loop.run_until_complete(session.open(visible=True,site=site))
+                            except Exception as exc:self.messages.put(('info',MAP_NAMES[site]+' 창 열기 실패 · '+type(exc).__name__))
+                        if sites:check_sites(sites)
+                    elif file=='setup':
+                        sites=session.enabled()
+                        result=check_sites(sites)
+                        missing=[site for site in sites if MAP_NAMES[site]+' 미연결' in (result or '')]
+                        if missing and not self.stop.is_set():check_sites(missing,True)
                     elif file=='login':
                         if session.enabled():check_sites(session.enabled(),True)
                         else:self.messages.put(('info','설정에서 등록할 지도를 켜세요.'))
@@ -1699,99 +1738,133 @@ class App:
             if direction is not None:self.sync_direction(direction)
             return
         win=self.sync_window=tk.Toplevel(self.ui)
-        win.title('공식 지도 ↔ 원신 맵스 · 수집 기록 동기화')
-        top=ttk.Frame(win,padding=10)
-        top.pack(fill='x')
-        scope=ttk.Combobox(top,values=list(SYNC_SCOPES),state='readonly',width=30)
-        scope.current(0)
-        scope.pack(side='left')
-        mode=ttk.Combobox(top,values=['합치기 · 양쪽에 추가만','공식 → 게임닷 덮어쓰기','게임닷 → 공식 덮어쓰기','시작점 ↔ 보상 · 추가만'],state='readonly',width=26)
-        mode.current(0)
-        mode.pack(side='left',padx=8)
-        login=ttk.Button(top,text='두 지도 로그인 (Chrome)',command=lambda:submit('login'))
-        login.pack(side='left')
-        compare=ttk.Button(top,text='비교',command=lambda:submit(current_mode()))
-        compare.pack(side='left',padx=6)
+        win.title('수집 기록 동기화')
+        win.geometry('960x595')
+        win.minsize(880,530)
+        header=tk.Frame(win,bg='#192e46',padx=18,pady=12)
+        header.pack(fill='x')
+        tk.Label(header,text='수집 기록 동기화',bg='#192e46',fg='white',font=('Malgun Gothic',15,'bold')).pack(side='left')
         def open_reference():
             try:os.startfile(ROOT/'reward-reference.html')
             except OSError as exc:messagebox.showerror('핀 대조표',str(exc),parent=win)
-        ttk.Button(top,text='핀 대조표',command=open_reference).pack(side='left')
-        ttk.Label(win,text='시작점 ↔ 보상은 ON인 지도별로 누락된 핀만 추가합니다. 여러 보상이 공유하는 시작점만으로는 상자를 추가하지 않습니다.').pack(anchor='w',padx=12)
-
-        status=tk.StringVar(value='로그인 후 비교하세요. 합치기는 등록만 하고, 덮어쓰기는 선택한 대상의 등록을 해제할 수도 있습니다.')
-        ttk.Label(win,textvariable=status,wraplength=900,padding=10).pack(anchor='w')
-        panel=ttk.Frame(win,padding=8)
+        ttk.Button(header,text='핀 대조표',command=open_reference).pack(side='right')
+        tabs=ttk.Frame(win,padding=(16,10,16,0));tabs.pack(fill='x')
+        start_tab=ttk.Button(tabs,text='시작점 ↔ 보상',command=lambda:choose_direction('starts'))
+        transfer_tab=ttk.Button(tabs,text='지도 간 전송',command=lambda:choose_direction('merge'))
+        start_tab.pack(side='left')
+        transfer_tab.pack(side='left',padx=6)
+        summary=ttk.Label(tabs,foreground='#405971')
+        summary.pack(side='right')
+        hint=tk.Label(win,anchor='w',justify='left',font=('Malgun Gothic',10),padx=12,pady=8,wraplength=820)
+        hint.pack(fill='x',padx=16,pady=(10,0))
+        top=ttk.Frame(win,padding=(16,10))
+        top.pack(fill='x')
+        scope=ttk.Combobox(top,values=list(SYNC_SCOPES),state='readonly',width=25)
+        scope.current(0)
+        scope.pack(side='left')
+        mode=ttk.Combobox(top,values=['양쪽 합치기 · 추가만','공식 → 게임닷 덮어쓰기','게임닷 → 공식 덮어쓰기'],state='readonly',width=25)
+        mode.current(0)
+        starts_mode=False
+        compare=ttk.Button(top,text='비교',style='Primary.TButton',command=lambda:submit(current_mode()))
+        compare.pack(side='right')
+        login=ttk.Button(top,text='지도 로그인',command=lambda:submit('login'))
+        login.pack(side='right',padx=6)
+        status=tk.StringVar()
+        ttk.Label(win,textvariable=status,wraplength=850,foreground='#36566e').pack(anchor='w',padx=18)
+        footer=ttk.Frame(win,padding=(16,8,16,12))
+        footer.pack(side='bottom',fill='x')
+        info=ttk.Label(win,text='',wraplength=830,foreground='#52657a')
+        info.pack(side='bottom',anchor='w',padx=16)
+        panel=ttk.Frame(win,padding=(16,10))
         panel.pack(fill='both',expand=True)
-        tree=ttk.Treeview(panel,columns=('scope','name','xy','id','point','delta','action'),show='headings',height=14)
-        for key,name,width in zip(tree['columns'],('지역 · 목록','보상 종류','공식 좌표','공식 ID','게임닷 핀','거리 차이','적용할 변경'),(175,124,120,76,95,76,110)):
+        tree=ttk.Treeview(panel,columns=('scope','name','xy','delta','action'),show='headings',height=7)
+        for key,name,width in zip(tree['columns'],('지역 · 목록','수집품','공식 좌표','변경 핀','적용할 변경'),(165,184,154,104,175)):
             tree.heading(key,text=name)
             tree.column(key,width=width,anchor='center')
         scroll=ttk.Scrollbar(panel,command=tree.yview)
         tree.configure(yscrollcommand=scroll.set)
         scroll.pack(side='right',fill='y')
         tree.pack(fill='both',expand=True)
-        info=ttk.Label(win,text='행을 누르면 두 지도에서 비교한 ID가 표시됩니다.',wraplength=850)
-        info.pack(anchor='w',padx=12)
         def describe(event):
             ids=tree.selection()
+            apply.configure(state='normal' if ids else 'disabled')
             if len(ids)==1:
                 row=records[int(ids[0])]
                 ids=', '.join(str(i) for i in row.get('official_ids',[row['official']]))
                 pins=', '.join(f'{server}/{pid[:10]}' for server,pid in row.get('game_ids',[(row['pin'],row['point'])]))
                 info.configure(text=f"공식 {ids} · 게임닷 {pins} · {row.get('source','')} · {row.get('basis','위치·속성')}")
-            else:info.configure(text=f'{len(ids)}개 선택')
+            elif ids:info.configure(text=f'{len(ids)}행 선택 · {sum(count(records[int(i)]) for i in ids)}핀 변경')
+            else:info.configure(text='행을 선택하면 해당 핀을 확인할 수 있습니다.' if records else '')
         tree.bind('<<TreeviewSelect>>',describe)
-        footer=ttk.Frame(win,padding=10)
-        footer.pack(fill='x')
+        def count(r):return len(r.get('game_ids' if r['to_game'] else 'official_ids',[None]))
         records=[]
         self.sync_token=object()
         self.sync_cancel=threading.Event()
-        def current_mode():return ('merge','official','gamedot','starts')[mode.current()]
+        def current_mode():return 'starts' if starts_mode else ('merge','official','gamedot')[mode.current()]
         def clear(event=None):
             records.clear()
             tree.delete(*tree.get_children())
             apply.configure(state='disabled')
             apply_all.configure(state='disabled',text='전체 적용')
             info.configure(text='')
-            status.set('현재 조건으로 다시 비교하세요.')
+            summary.configure(text='')
+            if starts_mode:
+                names=' · '.join(MAP_NAMES[k] for k in enabled_maps(self.settings))
+                hint.configure(bg='#deeee9',fg='#17574c',text='시작점만 등록됐다면 보상을, 보상만 등록됐다면 시작점을 추가합니다. 여러 상자가 공유하는 시작점은 따로 확인합니다.')
+                summary.configure(text='등록 ON    '+(names or '선택한 지도 없음'))
+            elif mode.current():
+                src,dst=('공식 지도','게임닷') if mode.current()==1 else ('게임닷','공식 지도')
+                hint.configure(bg='#fce5dc',fg='#902b16',text=f'{src} 기록으로 {dst}을 덮어씁니다. {dst}에만 있는 수집 표시가 해제될 수 있습니다.')
+            else:
+                hint.configure(bg='#deeee9',fg='#17574c',text='두 지도의 수집 기록을 합칩니다. 한쪽에만 있는 표시를 반대쪽에 추가하고 기존 표시는 유지합니다.')
+            status.set('비교를 누르면 변경할 핀을 미리 볼 수 있습니다. 아직 지도에는 저장되지 않습니다.')
         def submit(action,selected=None):
+            if starts_mode and not enabled_maps(self.settings):
+                status.set('설정에서 먼저 등록할 지도를 ON으로 켜세요.')
+                return
             clear()
             self.sync_cancel.clear()
-            for control in (scope,mode,compare,login):control.configure(state='disabled')
+            for control in (scope,mode,compare,login,start_tab,transfer_tab):control.configure(state='disabled')
             cancel.configure(state='disabled' if action=='login' else 'normal')
             status.set('지도 작업 대기 중 · 처리 중에는 다른 마킹 요청이 대기합니다.')
-            self.recognize_jobs.put(('sync',self.sync_token,scope.get(),action,selected,self.sync_cancel))
+            self.recognize_jobs.put(('sync',self.sync_token,'starts' if starts_mode and action=='login' else scope.get(),action,selected,self.sync_cancel))
         def ready(rows,message):
             status.set(message)
             if rows is None:return
             for control in (scope,mode):control.configure(state='readonly')
-            for control in (login,compare):control.configure(state='normal')
+            for control in (login,compare,start_tab,transfer_tab):control.configure(state='normal')
             cancel.configure(state='disabled')
             records.extend(rows)
             if rows:
                 add=sum(len(r.get('game_ids' if r['to_game'] else 'official_ids',[None])) for r in rows if r['desired'])
                 remove=sum(len(r.get('game_ids' if r['to_game'] else 'official_ids',[None])) for r in rows if not r['desired'])
-                info.configure(text=f'전체 적용 시 등록 {add:,}개 · 해제 {remove:,}개')
-                apply_all.configure(state='normal',text=f'전체 적용 ({len(rows):,}행)')
+                summary.configure(text=f'{len(rows):,}행   ·   추가 {add:,}핀   ·   해제 {remove:,}핀',foreground='#a7311b' if remove else '#096959')
+                info.configure(text='행을 선택하면 변경할 핀 ID를 볼 수 있습니다.')
+                apply_all.configure(state='normal',text=f'전체 적용 ({add+remove:,}핀)')
             for i,row in enumerate(rows):
                 target='게임닷' if row['to_game'] else '공식'
                 action='등록' if row['desired'] else '해제'
-                tree.insert('','end',iid=str(i),values=(row['scope'],row['name'],f"{row['x']:.0f}, {row['y']:.0f}",
-                    row['official'],row['point'][:10],row['distance'],target+' '+action),tags=(action,))
-            tree.tag_configure('해제',foreground='#ae2525')
-            if rows:apply.configure(state='normal')
+                name=row['name']
+                if starts_mode:
+                    name='보상 → 시작점' if row['name']=='시작점 보완' else '시작점 → 보상·누락 핀'
+                tree.insert('','end',iid=str(i),values=(row['scope'],name,f"{row['x']:.0f}, {row['y']:.0f}",
+                    f'{count(row)}개',target+' '+action),tags=(action,))
+            tree.tag_configure('해제',foreground='#a7311b',background='#fff1ed')
+            tree.tag_configure('등록',foreground='#095a50')
         def confirm(everything=False):
             selected=records.copy() if everything else [records[int(i)] for i in tree.selection()]
             if not selected:
                 status.set('적용할 행을 선택하세요. Ctrl 또는 Shift로 여러 행을 선택할 수 있습니다.')
                 return
-            lines=[scope.get(),mode.get(),f'{len({r["scope"] for r in selected})}개 목록 · {len(selected):,}행 적용']
+            lines=[scope.get(),'시작점 ↔ 보상 · 추가만' if starts_mode else mode.get(),f'{len({r["scope"] for r in selected})}개 목록 · {len(selected):,}행 적용']
             for side,title in ((False,'공식 지도'),(True,'게임닷')):
                 rows=[p for p in selected if p['to_game']==side]
                 counts=[len(p.get('game_ids' if side else 'official_ids',[None])) for p in rows]
                 add=sum(n for p,n in zip(rows,counts) if p['desired'])
                 lines.append(f'{title} 등록 {add}개 · 해제 {sum(counts)-add}개')
-            lines.append('묶음은 여러 핀에 순차 저장됩니다. 계정에 직접 저장합니다. 중단해도 저장된 변경은 유지됩니다. 적용할까요?')
+            if any(not r['desired'] for r in selected):
+                lines.append('주의 · 기존 수집 표시가 해제됩니다. 전송 방향을 확인하세요.')
+            lines.append('계정에 바로 저장됩니다. 중단해도 이미 저장된 변경은 유지됩니다. 적용할까요?')
             if messagebox.askyesno('전체 변경 적용' if everything else '선택한 기록 동기화','\n'.join(lines),parent=win,default='no'):
                 submit(current_mode(),selected)
         def close():
@@ -1803,23 +1876,32 @@ class App:
             if str(compare.cget('state'))=='disabled':
                 messagebox.showinfo('지도 동기화','진행 중인 작업이 끝난 뒤 방향을 변경하세요.',parent=win)
                 return
-            mode.current(('merge','official','gamedot','starts').index(direction))
+            nonlocal starts_mode
+            starts_mode=direction=='starts'
+            start_tab.configure(style='Primary.TButton' if starts_mode else 'TButton')
+            transfer_tab.configure(style='TButton' if starts_mode else 'Primary.TButton')
+            if starts_mode:
+                mode.pack_forget()
+                scope.configure(values=[v for v in SYNC_SCOPES if v.endswith('상자')])
+            else:
+                scope.configure(values=list(SYNC_SCOPES))
+                mode.current(('merge','official','gamedot').index(direction))
+                mode.pack(side='left',after=scope,padx=6)
+            scope.current(0)
+            summary.configure(foreground='#405971')
             clear()
-            if direction=='starts':scope.current(1)
-            elif scope.current()==1:scope.current(0)
-            status.set(scope.get()+' · '+mode.get()+' · 비교를 누르세요.')
         self.sync_direction=choose_direction
         self.sync_ready=ready
         win.protocol('WM_DELETE_WINDOW',close)
         for control in (scope,mode):control.bind('<<ComboboxSelected>>',clear)
-        apply_all=ttk.Button(footer,text='전체 적용',command=lambda:confirm(True),state='disabled')
+        apply_all=ttk.Button(footer,text='전체 적용',style='Primary.TButton',command=lambda:confirm(True),state='disabled')
         apply_all.pack(side='right',padx=6)
         ttk.Button(footer,text='선택 해제',command=lambda:tree.selection_remove(tree.selection())).pack(side='left',padx=6)
         apply=ttk.Button(footer,text='선택 항목 적용',command=confirm,state='disabled')
         apply.pack(side='right')
         cancel=ttk.Button(footer,text='중단',command=self.sync_cancel.set,state='disabled')
         cancel.pack(side='right',padx=6)
-        if direction is not None:choose_direction(direction)
+        choose_direction(direction or 'starts')
         ttk.Label(footer,text='게임닷 플레이위키 · CC BY-NC-SA 2.0 KR').pack(side='left',padx=10)
 
     def show_remaining(self):
@@ -1841,18 +1923,16 @@ class App:
         kind=selector(['상자 + 신의 눈','상자','신의 눈'],15)
         layer=selector(['지상 + 지하','지상','지하'],12)
         region=selector(['지도 전체'],24)
-        order=selector(['개수순','원석순'],9)
+
         refresh=ttk.Button(bar,text='새로고침')
         refresh.pack(side='right')
         status=ttk.Label(win,padding=(12,4),wraplength=900)
         status.pack(anchor='w')
         body=ttk.Frame(win,padding=10)
         body.pack(fill='both',expand=True)
-        tree=ttk.Treeview(body,columns=('area','count','gems'),show='headings',height=17,selectmode='browse')
+        tree=ttk.Treeview(body,columns=('area','count'),show='headings',height=11,selectmode='browse')
         tree.heading('area',text='많이 남은 구역')
         tree.heading('count',text='개수')
-        tree.heading('gems',text='예상 원석')
-        tree.column('gems',width=80,anchor='center')
         tree.column('area',width=190)
         tree.column('count',width=55,anchor='center')
         scroll=ttk.Scrollbar(body,command=tree.yview)
@@ -1869,28 +1949,12 @@ class App:
         picker.pack(anchor='w',padx=12)
         choices=ttk.Combobox(picker,state='readonly',width=75)
         choices.pack(side='left',pady=4)
-        seelie=ttk.Combobox(picker,values=['선령 미확인','단독 상자','연계 · 중복 제외'],state='disabled',width=18)
-        seelie.pack(side='left',padx=6)
-        overrides={}
-        ttk.Label(win,text='등급을 연결한 선령은 자동 합산합니다. 미확인 선령만 단독·연계로 지정하세요. 창을 닫으면 지정이 초기화됩니다.').pack(anchor='w',padx=12)
-        ttk.Label(win,text='보상 핀과 감실은 등급으로 계산합니다. 알려진 보조 핀은 제외하고, 등급 미상은 지역 평균 추정분으로 구분합니다.').pack(anchor='w',padx=12)
-        ttk.Button(win,text='원석 계산 기준',command=lambda:messagebox.showinfo('원석 계산 기준',
-            '평범 / 정교 / 진귀 / 화려 순서로 2 / 5 / 10 / 10개를 가정합니다.\n'
-            '몬드·리월 일반 지역은 0 / 2 / 5 / 10개입니다. 드래곤 스파인, 바람맞이 산, 고운각, 리사교, 층암거연, 침옥 협곡 등은 공식 지명 범위로 예외를 추정합니다.\n'
-            '신묘 5개(츠루미 0개), 지령 감실 40개(나타 이후 및 월령 감실 80개). 지방 전설은 0개로 둡니다.\n'
-            '보상 연결이 없는 퍼즐과 수동 지정한 선령은 같은 지도·지역·보상 구분의 전체 등급 표본 평균을 쓰며, 표본이 없으면 정교 1개로 봅니다. 실제 보상 확률과 다를 수 있습니다.\n'
-            '공식 핀 하나의 여러 보상은 합산합니다. 묶음 안에서 순서가 불분명하면 개수와 원석을 남은 핀 비율로 추정합니다.\n선령 미확인과 연계는 0개로 두고, 도착지 핀이 이미 마킹됐다면 그 보상도 제외합니다.\n지명 경계, 특수 보상, 여러 핀이 같은 상자로 연결되는 경우에 오차가 있습니다. 퀘스트·업적·신의 눈·기타 보상은 제외합니다.',parent=win)).pack(anchor='w',padx=12,pady=5)
         groups,names,rows={}, {}, []
         regions=[None]
         boxes=[]
         def highlight(event):
             i=choices.current()
             if not tree.selection() or i<0:return
-            seelie.set('')
-            seelie.configure(state='disabled')
-            if i and 'solo' in boxes[i-1]:
-                seelie.configure(state='readonly')
-                seelie.current(overrides.get((world.get(),boxes[i-1]['id']),0))
             if not hasattr(preview,'base'):return
             image=preview.base.copy()
             if i:
@@ -1901,41 +1965,22 @@ class App:
                 draw=ImageDraw.Draw(image)
                 for radius,color in [(15,'white'),(13,'#d12e36')]:
                     draw.ellipse((u-radius,v-radius,u+radius,v+radius),outline=color,width=3)
-                label=f"~{p['gems']:g}" if 'solo' not in p or overrides.get((world.get(),p['id'])) else f"0/{p['solo']:g}"
-                tx,ty=max(4,min(590,u+16)),max(4,min(334,v-24))
-                draw.rounded_rectangle((tx,ty,tx+43,ty+19),radius=4,fill='#142334')
-                draw.text((tx+5,ty+3),label,fill='#ffdc75')
             preview.image=ImageTk.PhotoImage(image,master=win)
             preview.configure(image=preview.image)
         choices.bind('<<ComboboxSelected>>',highlight)
-        def adjust(event):
-            i=choices.current()
-            if i<1 or 'solo' not in boxes[i-1] or not tree.selection():return
-            point=boxes[i-1]
-            overrides[world.get(),point['id']]=seelie.current()
-            rank(keep=rows[int(tree.selection()[0])][0])
-            tree.after_idle(lambda:restore_point(point['id']))
-        def restore_point(point_id):
-            for i,p in enumerate(boxes,1):
-                if p['id']==point_id:
-                    choices.current(i)
-                    highlight(None)
-                    break
-        seelie.bind('<<ComboboxSelected>>',adjust)
         def select(event=None):
             selected=tree.selection()
             if not selected:return
             (x,y),items=rows[int(selected[0])]
-            boxes[:]=sorted((p for p in items if p['kind']=='chest'),key=lambda p:-p['gems'])
-            chests=sum(p.get('reward_count',1) for p in boxes)
-            choices.configure(values=['구역 전체 보기 · 상자별 원석 확인']+[
-                f"{i}. {collectible_name(p)} · 약 {p['gems']:g}원석 · {p['basis']} · {'지하' if p['underground'] else '지상'} ({p['x']:.0f}, {p['y']:.0f})"
-                for i,p in enumerate(boxes,1)])
+            boxes[:]=items
+            chests=sum(p.get('reward_count',1) for p in items if p['kind']=='chest')
+            choices.configure(values=['구역 전체 보기']+[
+                f"{i}. {collectible_name(p)} · {'지하' if p['underground'] else '지상'} ({p['x']:.0f}, {p['y']:.0f})"
+                for i,p in enumerate(items,1)])
             choices.current(0)
-            seelie.set('')
-            seelie.configure(state='disabled')
             if hasattr(preview,'base'):del preview.base
-            detail.configure(text=f'{world.get()}  ·  중심 ({x}, {y})  ·  예상 원석 {sum(p["gems"] for p in boxes):,.1f}개     상자 {chests}개   신의 눈 {len(items)-len(boxes)}개   그중 지하 {sum(p["underground"] for p in items)}개')
+            eyes=sum(p['kind']=='oculus' for p in items)
+            detail.configure(text=f'{world.get()}  ·  상자 {chests}개   신의 눈 {eyes}개   지하 핀 {sum(p["underground"] for p in items)}개')
             try:
                 image=marked_map_preview(dict(map=DISTRIBUTION_MAPS[world.get()],x=x,y=y),{},items)
                 preview.base=image
@@ -1944,8 +1989,6 @@ class App:
             except Exception:
                 preview.configure(image='',text='지도 이미지를 불러오지 못했습니다. 지도 업데이트를 확인하세요.')
         def rank(event=None,keep=None):
-            seelie.set('')
-            seelie.configure(state='disabled')
             tree.delete(*tree.get_children())
             preview.configure(image='',text='')
             detail.configure(text='')
@@ -1959,25 +2002,18 @@ class App:
                 matches=[p for p in items if (not k or p['kind']==('chest' if k==1 else 'oculus'))
                          and (not l or p['underground']==(l==2))]
                 for p in matches:
-                    if 'solo' in p:
-                        state=overrides.get((world.get(),p['id']),0)
-                        p['gems']=p['solo'] if state==1 else 0
-                        p['basis']=(f"선령 미확인 · 단독 시 {p['solo']:g}개",'단독 상자 · 지역 추정','연계 · 중복 제외')[state]
-                    totals[None]+=p['gems']
-                    if len(regions)>1:totals[p.get('area_id') or 0]+=p['gems']
+                    totals[None]+=p.get('reward_count',1)
+                    if len(regions)>1:totals[p.get('area_id') or 0]+=p.get('reward_count',1)
                 if selected:matches=[p for p in matches if (p.get('area_id') or 0)==regions[selected]]
                 if matches:rows.append((key,matches))
-            region.configure(values=[f"{REGION_NAMES.get(code,'기타 지역') if code else ('지도 전체' if code is None else '미분류')} · 약 {totals[code]:,.1f}원석" for code in regions])
+            region.configure(values=[f"{REGION_NAMES.get(code,'기타 지역') if code else ('지도 전체' if code is None else '미분류')} · {totals[code]:,}개" for code in regions])
             region.current(selected)
-            rows.sort(key=lambda row:(-round(sum(p['gems'] for p in row[1]),1) if order.current() else 0,-sum(p.get('reward_count',1) for p in row[1]),row[0]))
+            rows.sort(key=lambda row:(-sum(p.get('reward_count',1) for p in row[1]),row[0]))
             for i,(key,items) in enumerate(rows):
                 name=names.get(key,'공식 지도')
                 if name=='공식 지도':name=str(key)
-                tree.insert('','end',iid=str(i),values=(f'{i+1}. {name}',sum(p.get('reward_count',1) for p in items),f'{sum(p["gems"] for p in items):,.1f}'))
-            unknown=[p for _,v in rows for p in v if 'solo' in p and not overrides.get((world.get(),p['id']))]
-            possible=sum(p['solo'] for p in unknown)
-            fallback=sum(p['gems'] for _,v in rows for p in v if p['basis'].startswith(('등급 미상','표본 없음','단독 상자')))
-            status.configure(text=f'예상 원석 {totals[regions[selected]]:,.1f}개 (지역 평균 등 {fallback:,.1f}개 포함)  ·  미등록 보상·눈 {sum(p.get('reward_count',1) for _,v in rows for p in v):,}개  ·  {len(rows):,}개 구역     미확인 선령 {len(unknown)}개가 모두 단독이면 +{possible:,.1f}원석')
+                tree.insert('','end',iid=str(i),values=(f'{i+1}. {name}',sum(p.get('reward_count',1) for p in items)))
+            status.configure(text=f'미등록 수집품 {totals[regions[selected]]:,}개  ·  {len(rows):,}개 구역')
             if rows:
                 index=next((i for i,(key,_) in enumerate(rows) if key==keep),0)
                 tree.selection_set(str(index))
@@ -1988,7 +2024,7 @@ class App:
             groups.update(data)
             names.update(places)
             refresh.configure(state='normal')
-            for box in (world,kind,layer,region,order):box.configure(state='readonly')
+            for box in (world,kind,layer,region):box.configure(state='readonly')
             if error:status.configure(text='조회 실패 · 지도 로그인과 연결을 확인하세요. '+error[:120])
             else:rank()
         def load(event=None):
@@ -1999,7 +2035,7 @@ class App:
             rank()
             status.configure(text='선택한 지도 마킹 내역을 확인하고 있습니다…')
             refresh.configure(state='disabled')
-            for box in (world,kind,layer,region,order):box.configure(state='disabled')
+            for box in (world,kind,layer,region):box.configure(state='disabled')
             self.remaining_token=object()
             self.recognize_jobs.put(('remaining',self.remaining_token,DISTRIBUTION_MAPS[world.get()]))
         def close():
@@ -2010,7 +2046,7 @@ class App:
         win.protocol('WM_DELETE_WINDOW',close)
         tree.bind('<<TreeviewSelect>>',select)
         world.bind('<<ComboboxSelected>>',load)
-        for box in (kind,layer,region,order):box.bind('<<ComboboxSelected>>',rank)
+        for box in (kind,layer,region):box.bind('<<ComboboxSelected>>',rank)
         refresh.configure(command=load)
         load()
 
@@ -2102,7 +2138,11 @@ class App:
         record=self.read_event(file)
         if record.get('queue_state') in ('held','deleted') or record.get('registration',{}).get('status')=='marked':
             return
-        if record.get('registration',{}).get('action')=='unmark':
+        previous=record.get('registration',{})
+        if getattr(session,'automatic',False) is True and (previous.get('action') or not previous.get('retry_at')
+                or previous['retry_at']>time.time() or record.get('status')!='located'):
+            return
+        if previous.get('action')=='unmark':
             state=await session.unregister(file,self.read_event,self.write_event,self.shared_start)
             if state.get('status')=='unmarked':
                 self.messages.put(('unmarked',collectible_name(state['target'])+f' · 핀 {state["target"]["id"]}'))
@@ -2141,13 +2181,31 @@ class App:
                     return
         record=self.read_event(file)
         if record.get('status')=='located' and record.get('register_requested'):
-            self.messages.put(('located','선택한 지도에 저장됐는지 확인하고 있습니다.'))
+            automatic=getattr(session,'automatic',False) is True
+            if not automatic:self.messages.put(('located','선택한 지도에 저장됐는지 확인하고 있습니다.'))
+            began=time.monotonic()
             state=await session.register(file,self.read_event,self.write_event,self.reserved_points,
                 registered=lambda file,map_id:self.reserved_points(file,map_id,marked_only=True))
+            self.messages.put(('info',f"좌표 확인 후 등록 처리 {time.monotonic()-began:.2f}초 · {state.get('status','')}"))
+            if hasattr(self,'retry_due'):
+                with self.lock:
+                    self.retry_due.pop(file,None)
+                    if state.get('retry_at') and state['status']=='unregistered':
+                        self.retry_due[file]=(state['retry_at'],state['retry_maps'])
             for site in state.get('confirmed_maps',[]):
-                self.messages.put(('map_status',(site,'연결됨')))
+                if site not in previous.get('confirmed_maps',[]):self.messages.put(('map_status',(site,'연결됨')))
+            for site,label in MAP_NAMES.items():
+                if label+' 로그인' in state.get('reason',''):
+                    self.messages.put(('map_status',(site,'미연결')))
+                    self.login_ready.clear()
+                elif label+' 서버 혼잡' in state.get('reason',''):
+                    self.messages.put(('map_status',(site,'서버 혼잡')))
+                elif label+' 서버 오류' in state.get('reason',''):
+                    self.messages.put(('map_status',(site,'서버 오류')))
+                elif label+' 응답 확인 실패' in state.get('reason',''):
+                    self.messages.put(('map_status',(site,'확인 실패')))
             if state['status']=='marked':
-                if hasattr(self,'login_ready') and not self.login_ready.is_set():
+                if hasattr(self,'login_ready') and not self.login_ready.is_set() and set(enabled_maps(getattr(self,'settings',{})))<=set(state.get('confirmed_maps',[])):
                     self.login_ready.set()
                     self.messages.put(('setup_complete','선택한 지도에 등록을 확인했습니다.'))
                 target=state['target']
@@ -2175,7 +2233,9 @@ class App:
                 self.messages.put(('registered',{'text':text,'preview':preview}))
             else:
                 reason=state.get('reason','저장 확인 실패')
-                if reason in ('이미 마킹되었습니다','이미 마킹되었을수 있습니다'):
+                if state.get('retry_at'):
+                    self.messages.put(('info' if automatic else 'error',reason+' · 자동 재시도 대기'))
+                elif reason in ('이미 마킹되었습니다','이미 마킹되었을수 있습니다'):
                     self.messages.put(('info',reason))
                 elif any(o.get('done') for o in state.get('operations',[])):
                     ops=state['operations']
@@ -2198,6 +2258,7 @@ class App:
                 elif record.get('register_requested'):
                     wanted=registration.get('status')!='marked'
                     if only_unprocessed:
+                        if registration.get('retry_at') or (registration.get('pending_maps') and registration.get('status')=='unregistered'):continue
                         wanted=wanted and (status=='pending' or (status=='located' and (registration.get('status') in ('pending','sending') or bool(registration.get('target')))))
                 else:
                     wanted=status=='pending' if only_unprocessed else status!='located'
@@ -2216,6 +2277,10 @@ class App:
         sites=enabled_maps(self.settings)
         if sites!=['official']:text+='\n등록 지도 · '+(' + '.join(MAP_NAMES[k] for k in sites) or '모두 OFF')
         self.key_text.set(text)
+        for kind,badge in getattr(self,'key_badges',{}).items():badge.configure(text=self.settings['bindings'][kind])
+        for site,flag in getattr(self,'site_labels',{}).items():
+            on=site in sites
+            flag.configure(text='등록 ON' if on else '등록 OFF',bg='#d7f2e8' if on else '#e9edf2',fg='#086350' if on else '#59697b')
 
     def binding_menu(self):
         if getattr(self,'binding_window',None) and self.binding_window.winfo_exists():
@@ -2223,12 +2288,13 @@ class App:
             return
         dialog=self.binding_window=tk.Toplevel(self.ui)
         dialog.title('키·알림·인식 설정')
+        dialog.configure(bg='#eff3f7')
         dialog.transient(self.ui)
-        panel=ttk.LabelFrame(dialog,text='연결 지도',padding=14)
-        panel.grid(row=0,column=2,rowspan=15,sticky='new',padx=14,pady=14)
+        panel=ttk.LabelFrame(dialog,text='연결 지도',padding=10)
+        panel.grid(row=0,column=2,rowspan=15,sticky='new',padx=14,pady=8)
         def check(sites,visible=False):
-            if any(v.get() in ('로그인 중','창 닫기 대기') for v in self.map_status.values()):return
-            for site in sites:self.map_status[site].set('로그인 중' if visible and 'gamedot' in sites else '확인 중…')
+            if any(v.get() in ('로그인 중','창 닫기 대기','확인 중…') for v in self.map_status.values()):return
+            for site in sites:self.map_status[site].set('로그인 중' if visible else '확인 중…')
             self.recognize_jobs.put(('connections',list(sites),visible))
         def save_choice(key,value,display):
             updated=dict(self.settings)
@@ -2244,14 +2310,16 @@ class App:
             display()
             self.update_key_text()
             if key.endswith('_enabled'):
+                self.queue_dirty=True
                 if getattr(self,'remaining_window',None) and self.remaining_window.winfo_exists():
                     self.remaining_token=None
                     self.remaining_ready=None
                     self.remaining_window.destroy()
                 if not enabled_maps(updated):self.recognize_jobs.put(None)
+                elif value.get():check([key.removesuffix('_enabled')])
         def map_row(site,row):
             line=ttk.Frame(panel)
-            line.grid(row=row,column=0,sticky='ew',pady=6)
+            line.grid(row=row,column=0,sticky='ew',pady=4)
             ttk.Label(line,text=MAP_NAMES[site],width=15).pack(side='left')
             ttk.Label(line,textvariable=self.map_status[site],width=10).pack(side='left')
             key=site+'_enabled'
@@ -2270,10 +2338,10 @@ class App:
             ttk.Label(arrows,text=label).grid(row=1,column=col,padx=6,pady=3)
         map_row('official',2)
         ttk.Separator(panel).grid(row=3,column=0,sticky='ew',pady=10)
-        ttk.Label(panel,text='맵스 로그인 시 앱이 연 지도 탭은 닫힙니다.\n로그인 후 앱 전용 Chrome 창을 모두 닫으면\n연결 상태를 자동 확인합니다.\n\nON인 지도에 등록합니다. 변경 즉시 저장됩니다.\n맵스는 개별 대응 상자·신의 눈만 지원합니다.\n기타 수집품은 공식맵만 지원합니다.\n화살표는 ON/OFF와 별도로 수동 전송 창을 엽니다.\n↑ ↓ 선택한 기록 덮어쓰기  ·  ↕ 등록만 합치기').grid(row=4,column=0,sticky='w')
+        ttk.Label(panel,text='앱 전용 Chrome에서 로그인 후 창을 닫으세요.\n등록 ON/OFF는 즉시 저장됩니다.\n기타 수집품은 공식 지도만 지원합니다.\n\n화살표는 수동 전송 창을 엽니다.\n↑ ↓ 덮어쓰기  ·  ↕ 누락 표시만 추가').grid(row=4,column=0,sticky='w')
         ttk.Button(panel,text='연결 상태 새로고침',command=lambda:check(MAP_NAMES)).grid(row=5,column=0,pady=(12,0))
         options=ttk.LabelFrame(panel,text='상자 위치 탐색 · 즉시 저장',padding=8)
-        options.grid(row=6,column=0,sticky='ew',pady=6)
+        options.grid(row=6,column=0,sticky='ew',pady=4)
         basis=tk.StringVar(dialog,value=self.settings['search_basis'])
         starts=tk.BooleanVar(dialog,value=self.settings['link_starts'])
         for n,(code,label) in enumerate([('both','양쪽 활용'),('official','공식맵 우선'),('gamedot','맵스 우선')]):
@@ -2292,36 +2360,32 @@ class App:
         ttk.Label(options,textvariable=hint).grid(row=3,column=0,columnspan=3,sticky='w')
         ttk.Button(options,text='시작점 ↔ 보상 동기화',command=lambda:self.show_sync('starts')).grid(row=4,column=0,columnspan=3,sticky='ew',pady=4)
         check(MAP_NAMES)
-        def refresh_after_login(event):
-            if event.widget==dialog and any(v.get() in ('미연결','확인 실패') for v in self.map_status.values()):
-                check(MAP_NAMES)
-        dialog.bind('<FocusIn>',refresh_after_login)
-        ttk.Label(dialog,text='보조키 없는 단일 키 · 입력은 게임에도 전달됩니다.').grid(row=0,column=0,columnspan=2,padx=12,pady=12)
+        ttk.Label(dialog,text='보조키 없는 단일 키 · 입력은 게임에도 전달됩니다.').grid(row=0,column=0,columnspan=2,padx=12,pady=8)
         choices={}
         for row,(kind,name) in enumerate(KIND_NAMES.items(),1):
-            ttk.Label(dialog,text=name).grid(row=row,column=0,padx=12,pady=6)
+            ttk.Label(dialog,text=name).grid(row=row,column=0,padx=12,pady=4)
             choices[kind]=tk.StringVar(value=self.settings['bindings'][kind])
             ttk.Combobox(dialog,textvariable=choices[kind],values=list(KEY_OPTIONS),state='readonly').grid(row=row,column=1,padx=12)
         hold=tk.StringVar(value=f'{self.settings["notification_hold"]:g}')
         fade=tk.StringVar(value=f'{self.settings["notification_fade"]:g}')
-        ttk.Label(dialog,text='알림 표시 시간(초)').grid(row=4,column=0,padx=12,pady=6)
+        ttk.Label(dialog,text='알림 표시 시간(초)').grid(row=4,column=0,padx=12,pady=4)
         ttk.Entry(dialog,textvariable=hold).grid(row=4,column=1,padx=12)
-        ttk.Label(dialog,text='페이드 시간(초, 0=바로 닫기)').grid(row=5,column=0,padx=12,pady=6)
+        ttk.Label(dialog,text='페이드 시간(초, 0=바로 닫기)').grid(row=5,column=0,padx=12,pady=4)
         ttk.Entry(dialog,textvariable=fade).grid(row=5,column=1,padx=12)
-        ttk.Label(dialog,text='지도 자동 판별 → 기본 검색 → 축척별 추가 검색 (최대 3회)\n저사양 모드는 전체 지도만 인식합니다.').grid(row=7,column=0,columnspan=2,padx=12,pady=6)
+        ttk.Label(dialog,text='지도 자동 판별 → 기본 검색 → 축척별 추가 검색 (최대 3회)\n저사양 모드는 전체 지도만 인식합니다.').grid(row=7,column=0,columnspan=2,padx=12,pady=4)
         exposure=tk.StringVar(value=f'{self.settings["hdr_exposure_percent"]:g}')
-        ttk.Label(dialog,text='HDR 캡처 밝기(%, 낮을수록 어둡게)').grid(row=8,column=0,padx=12,pady=6)
+        ttk.Label(dialog,text='HDR 캡처 밝기(%, 낮을수록 어둡게)').grid(row=8,column=0,padx=12,pady=4)
         exposure_entry=ttk.Entry(dialog,textvariable=exposure)
         exposure_entry.grid(row=8,column=1,padx=12)
         inverse=tk.BooleanVar(value=self.settings['hdr_inverse_enabled'])
         def toggle_inverse():
             exposure_entry.configure(state='disabled' if inverse.get() else 'normal')
-        ttk.Checkbutton(dialog,text='HDR 역보정 (기본 켜짐)',variable=inverse,command=toggle_inverse).grid(row=9,column=0,columnspan=2,padx=12,pady=6)
+        ttk.Checkbutton(dialog,text='HDR 역보정 (기본 켜짐)',variable=inverse,command=toggle_inverse).grid(row=9,column=0,columnspan=2,padx=12,pady=4)
         toggle_inverse()
-        ttk.Label(dialog,text='켜짐: 모니터 SDR 흰색 역보정 + 감마 2.2\n꺼짐: 위 밝기로 Reinhard 변환 · 다음 캡처부터 적용').grid(row=10,column=0,columnspan=2,padx=12,pady=6)
+        ttk.Label(dialog,text='켜짐: 모니터 SDR 흰색 역보정 + 감마 2.2\n꺼짐: 위 밝기로 Reinhard 변환 · 다음 캡처부터 적용').grid(row=10,column=0,columnspan=2,padx=12,pady=4)
         low_resource=tk.BooleanVar(value=self.settings.get('low_resource_mode',False))
-        ttk.Checkbutton(dialog,text='저사양 모드 — 전체 지도 전용',variable=low_resource).grid(row=11,column=0,columnspan=2,padx=12,pady=6)
-        ttk.Label(dialog,text='브라우저 예열을 생략하고 자동 등록 브라우저를 작업 후 닫습니다.\n등록 준비가 느려질 수 있습니다. 직접 연 지도 창은 유지합니다.',wraplength=420).grid(row=12,column=0,columnspan=2,padx=12,pady=6)
+        ttk.Checkbutton(dialog,text='저사양 모드 — 전체 지도 전용',variable=low_resource).grid(row=11,column=0,columnspan=2,padx=12,pady=4)
+        ttk.Label(dialog,text='브라우저 예열을 생략하고 자동 등록 브라우저를 작업 후 닫습니다.\n등록 준비가 느려질 수 있습니다. 직접 연 지도 창은 유지합니다.',wraplength=420).grid(row=12,column=0,columnspan=2,padx=12,pady=4)
         def apply():
             values={k:v.get() for k,v in choices.items()}
             try:
@@ -2344,8 +2408,8 @@ class App:
                 dialog.destroy()
             except Exception as exc:
                 messagebox.showerror('키 설정',str(exc),parent=dialog)
-        ttk.Button(dialog,text='저장',command=apply).grid(row=13,column=0,columnspan=2,pady=12)
-        ttk.Button(dialog,text='소리·캡처 대기시간 설정',command=self.sound_menu).grid(row=14,column=0,columnspan=2,pady=6)
+        ttk.Button(dialog,text='저장',command=apply).grid(row=13,column=0,columnspan=2,pady=8)
+        ttk.Button(dialog,text='소리·캡처 대기시간 설정',command=self.sound_menu).grid(row=14,column=0,columnspan=2,pady=4)
 
     def play_clip(self,clip,volume=None):
         try:
@@ -2367,7 +2431,7 @@ class App:
         dialog.title('소리·캡처 대기시간 설정')
         dialog.transient(self.ui)
         master=tk.BooleanVar(value=self.settings['sound_enabled'])
-        voice_volume=tk.DoubleVar(value=self.settings.get('voice_volume',self.settings.get('sound_volume',100)))
+        alert_volume=tk.DoubleVar(value=self.settings.get('alert_volume',self.settings.get('sound_volume',100)))
         capture_volume=tk.DoubleVar(value=self.settings.get('capture_volume',self.settings.get('sound_volume',100)))
         delay=tk.StringVar(value=f'{self.settings["capture_delay_ms"]:g}')
         ttk.Checkbutton(dialog,text='소리 켜기 (캡처·성공·실패)',variable=master).grid(row=0,column=0,columnspan=3,sticky='w',padx=12,pady=8)
@@ -2375,36 +2439,26 @@ class App:
         ttk.Entry(dialog,textvariable=delay,width=9).grid(row=1,column=2,padx=12)
         ttk.Label(dialog,text='패드 → 키보드 UI 전환을 기다립니다. 1000ms = 1초').grid(row=2,column=0,columnspan=3,pady=6)
         volume_frame=ttk.Frame(dialog);volume_frame.grid(row=3,column=0,columnspan=3,sticky='ew',padx=12)
-        for row,(label,variable) in enumerate([('캐릭터 음성 볼륨 (성공·실패)',voice_volume),('캡처 SE 볼륨',capture_volume)]):
+        for row,(label,variable) in enumerate([('등록 알림 볼륨',alert_volume),('캡처 알림 볼륨',capture_volume)]):
             ttk.Label(volume_frame,text=label).grid(row=row,column=0,sticky='w')
             ttk.Scale(volume_frame,from_=0,to=100,variable=variable,length=240).grid(row=row,column=1,padx=8)
             ttk.Spinbox(volume_frame,from_=0,to=100,textvariable=variable,width=6).grid(row=row,column=2)
             ttk.Label(volume_frame,text='%').grid(row=row,column=3)
         capture=tk.StringVar(value=self.settings['capture_sound'])
-        frame=ttk.LabelFrame(dialog,text='캡처 SE — 하나 선택')
+        frame=ttk.LabelFrame(dialog,text='캡처 알림 선택')
         frame.grid(row=4,column=0,columnspan=3,sticky='ew',padx=12,pady=8)
         for i,clip in enumerate(self.sound_bank.get('capture',[])):
             ttk.Radiobutton(frame,text=clip['name'],variable=capture,value=clip['id']).grid(row=i,column=0,sticky='w',padx=8)
             ttk.Button(frame,text='듣기',command=lambda c=clip:self.play_clip(c,capture_volume.get())).grid(row=i,column=1,padx=8)
-        voices=ttk.LabelFrame(dialog,text='등록 성공 — 켜진 캐릭터 중 랜덤 (일부 캐릭터 최대 6종)')
-        voices.grid(row=5,column=0,columnspan=3,padx=12,pady=8,sticky='ew')
-        enabled={}
-        for i,(key,name) in enumerate(VOICE_CHARACTERS.items()):
-            clips=self.sound_bank.get('success',{}).get(key,{}).get('clips',[])
-            enabled[key]=tk.BooleanVar(value=self.settings['voice_characters'].get(key,True))
-            cell=ttk.Frame(voices);cell.grid(row=i//3,column=i%3,sticky='w',padx=6,pady=3)
-            button=ttk.Checkbutton(cell,text=f'{name} ({len(clips)}종)' if clips else f'{name} (음원 없음)',variable=enabled[key])
-            button.pack(side='left')
-            if clips:ttk.Button(cell,text='▶',width=2,command=lambda cs=clips:self.play_clip(random.choice(cs),voice_volume.get())).pack(side='left')
-            else:button.state(['disabled'])
-        failures=ttk.LabelFrame(dialog,text='등록 실패 — 랜덤')
-        failures.grid(row=6,column=0,columnspan=3,padx=12,pady=6,sticky='ew')
-        for i,clip in enumerate(self.sound_bank.get('failure',[])):
-            ttk.Button(failures,text=clip.get('name',f'실패 {i+1}'),command=lambda c=clip:self.play_clip(c,voice_volume.get())).pack(side='left',padx=5,pady=4)
+        alerts=ttk.LabelFrame(dialog,text='등록 알림',padding=8)
+        alerts.grid(row=5,column=0,columnspan=3,padx=12,pady=8,sticky='ew')
+        for kind,title in [('registered','등록 완료 · 맑은 종'),('error','등록 실패 · 두 번 확인')]:
+            clip=select_sound(self.sound_bank,{'sound_enabled':True},kind)
+            ttk.Button(alerts,text=title,command=lambda c=clip:self.play_clip(c,alert_volume.get())).pack(side='left',padx=4)
         def save_sound():
             try:
-                updated=dict(self.settings,sound_enabled=master.get(),voice_volume=audio_volume(voice_volume.get()),capture_volume=audio_volume(capture_volume.get()),capture_delay_ms=float(delay.get()),
-                    capture_sound=capture.get(),voice_characters={k:v.get() for k,v in enabled.items()})
+                updated=dict(self.settings,sound_enabled=master.get(),alert_volume=audio_volume(alert_volume.get()),capture_volume=audio_volume(capture_volume.get()),capture_delay_ms=float(delay.get()),
+                    capture_sound=capture.get())
                 capture_delay(updated)
                 if updated['capture_sound'] not in {c['id'] for c in self.sound_bank.get('capture',[])}:
                     raise ValueError('캡처 효과음을 선택하세요.')
@@ -2439,12 +2493,23 @@ class App:
             with self.lock:
                 if file in self.active:
                     state='처리 중' if file==self.processing else '처리 대기'
-            reason=record.get('registration',{}).get('reason') or record.get('error','')
+            registration=record.get('registration',{})
+            reason=registration.get('reason') or record.get('error','')
+            if not held and state=='미등록' and registration.get('retry_at'):
+                due=datetime.fromtimestamp(registration['retry_at']).strftime('%H:%M:%S')
+                reason=f'{due} 재시도 · '+reason
+                state='자동 대기' if set(registration['retry_maps']).intersection(enabled_maps(self.settings)) else '지도 OFF'
+
             target=record.get('registration',{}).get('target')
             name=collectible_name(target) if target else KIND_NAMES.get(record.get('kind'),'—')
-            self.queue_tree.insert('', 'end',iid=file.name,text=file.stem,values=(name,state,reason))
+            stamp=file.stem
+            if re.match(r'^\d{8}_\d{6}',stamp):stamp=f'{stamp[4:6]}/{stamp[6:8]}  {stamp[9:11]}:{stamp[11:13]}:{stamp[13:15]}'
+            self.queue_tree.insert('', 'end',iid=file.name,text=stamp,values=(name,state,reason),tags=(state,))
             if file.name in selected:
                 self.queue_tree.selection_add(file.name)
+
+        size=len(self.queue_tree.get_children())
+        self.queue_count.set(f'{size}건  ·  자동 대기는 서버 복구 시 재시도합니다.' if size else '표시할 항목이 없습니다.')
 
     def act_on_file(self,file,action):
         with self.lock:
@@ -2454,6 +2519,7 @@ class App:
                 record=capture_metadata(file)
                 if record.get('queue_state')=='deleted' or record.get('registration',{}).get('status')=='marked':
                     return False
+                if hasattr(self,'retry_due'):self.retry_due.pop(file,None)
                 if action=='retry':
                     record['queue_state']='active'
                     if record.get('status')=='failed':
@@ -2476,6 +2542,7 @@ class App:
     def queue_action(self,action,all_items=False):
         names=self.queue_tree.get_children() if all_items else self.queue_tree.selection()
         if not names:
+            self.status.set('목록에서 처리할 항목을 선택하세요.')
             return
         if action=='retry' and self.max_distance is None:
             messagebox.showerror('거리 제한','양수 거리 제한을 입력하세요.')
@@ -2524,6 +2591,7 @@ class App:
             self.ui.after(3600000,self.schedule_cleanup)
 
     def poll(self):
+        self.retry_ready()
         while not self.messages.empty():
             kind,text=self.messages.get()
             if kind=='map_status':
@@ -2557,7 +2625,7 @@ class App:
                 kind='info'
             elif text.startswith('준비됨') and not self.login_ready.is_set():
                 text='지도 로그인 후 단축키를 사용하세요.'
-            self.queue_dirty=True
+            if kind in ('refresh','saved','registered','unmarked','error'):self.queue_dirty=True
             if kind=='refresh':
                 continue
             payload=notification(kind,text)
@@ -2610,7 +2678,7 @@ def distribution_self_test():
         report['components']['reference']=(ROOT/'reward-reference.html').is_file()
         report['components']['timezone']=datetime.now(ZoneInfo('Asia/Seoul')).utcoffset().total_seconds()==32400
         bank=json.loads((SOUNDS/'manifest.json').read_text(encoding='utf8'))
-        clips=[c for v in bank['success'].values() for c in v['clips']]+bank['failure']+bank['capture']
+        clips=bank['capture']
         for clip in clips:sound_path(clip)
         report['components']['audio_files']=len(clips)
         with tempfile.TemporaryDirectory(dir=ROOT) as temporary:

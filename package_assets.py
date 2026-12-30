@@ -42,7 +42,17 @@ for relative in ['build-work/capture-hdr.exe','upstream-genshin-overlay/build/Re
     source=root/relative
     if not source.is_file():raise FileNotFoundError(source)
     destination=target/relative;destination.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(source,destination)
-for relative in ['sounds','upstream-genshin-overlay/build/Release/map_data','THIRD_PARTY_LICENSES']:
+# Only the reviewed application effects are distributed.
+allowed={'capture/'+name+'.wav' for name in ('bell','double','pop','shutter','sparkle')}
+import json
+manifest=json.loads((root/'sounds/manifest.json').read_text(encoding='utf8'))
+if set(manifest)!={'capture'} or {v['file'] for v in manifest['capture']}!=allowed:
+    raise RuntimeError('Unexpected alert assets')
+for name in sorted(allowed|{'manifest.json'}):
+    dest=target/'sounds'/name
+    dest.parent.mkdir(parents=True,exist_ok=True)
+    shutil.copy2(root/'sounds'/name,dest)
+for relative in ['upstream-genshin-overlay/build/Release/map_data','THIRD_PARTY_LICENSES']:
     shutil.copytree(root/relative,target/relative,dirs_exist_ok=True,ignore=shutil.ignore_patterns('.playback','map-index.bin.gz','published-index.json'))
 for name in ['README.md','LICENSE','THIRD_PARTY_NOTICES.md','reward-links.json','reward-reference.html']:shutil.copy2(root/name,target/name)
 templates=root/'map-overlay-templates.npz'

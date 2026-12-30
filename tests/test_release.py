@@ -10,14 +10,15 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):app.capture_delay({'capture_delay_ms':-1})
     def test_sound_assets(self):
         bank=json.loads((app.SOUNDS/'manifest.json').read_text(encoding='utf8'))
-        self.assertEqual(len(bank['success']),17)
-        clips=[c for v in bank['success'].values() for c in v['clips']]+bank['failure']+bank['capture']
-        self.assertEqual(len(clips),66)
+        self.assertEqual(set(bank),{'capture'})
+        clips=bank['capture']
+        self.assertEqual(len(clips),5)
         for clip in clips:app.sound_path(clip)
     def test_separate_volume(self):
-        values={'voice_volume':25,'capture_volume':75}
-        self.assertEqual(app.clip_volume(values,{'file':'success/test.wav'}),25)
-        self.assertEqual(app.clip_volume(values,{'file':'capture/test.wav'}),75)
+        values={'alert_volume':25,'capture_volume':75}
+        bank=json.loads((app.SOUNDS/'manifest.json').read_text(encoding='utf8'))
+        for kind,expected in [('registered',25),('error',25),('saved',75)]:
+            self.assertEqual(app.clip_volume(values,app.select_sound(bank,{},kind)),expected)
     def test_puzzle_and_mora_categories(self):
         labels,_=classified_labels([{'id':186,'children':[{'id':713,'name':'Assembly Modules'}]},
                                    {'id':51,'children':[{'id':723,'name':'Regional container'}]}])
