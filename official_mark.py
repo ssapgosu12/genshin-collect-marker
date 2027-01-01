@@ -414,7 +414,7 @@ async def map_request(page,site,url,body=None):
             finally:
                 await response.dispose()
         except (PlaywrightError,TimeoutError,ValueError) as exc:
-            if attempt or body is not None:
+            if attempt or body is not None or type(exc).__name__=='TargetClosedError':
                 raise RuntimeError(f'{MAP_NAMES[site]} 응답 확인 실패 · {type(exc).__name__}') from exc
             wait=.3
 
@@ -748,13 +748,20 @@ class RegistrationSession:
             raise RuntimeError('Chrome 로그인 창이 정상적으로 종료되지 않았습니다. 창을 닫고 다시 시도하세요.')
 
     async def check_connection(self,site,visible=False):
-        await self.open(visible=visible,site=site)
-        if site=='official':
-            await OfficialMap(self.page,2).read()
-            return True
-        authenticated=(await gamedot_request(self.gamedot_page,'/api/auth/me')).get('authenticated')
-        if type(authenticated)!=bool:raise RuntimeError('원신맵스 인증 응답 형식 오류')
-        return authenticated
+        for attempt in range(2):
+            try:
+                await self.open(visible=visible,site=site)
+                if site=='official':
+                    await OfficialMap(self.page,2).read()
+                    return True
+                authenticated=(await gamedot_request(self.gamedot_page,'/api/auth/me')).get('authenticated')
+                if type(authenticated)!=bool:raise RuntimeError('원신맵스 인증 응답 형식 오류')
+                return authenticated
+            except (PlaywrightError,RuntimeError) as exc:
+                # The tab can outlive its request context. Only repeat the read-only probe.
+                cause=exc.__cause__ or exc
+                if visible or attempt or type(cause).__name__!='TargetClosedError':raise
+                await self.close()
 
     async def game_remaining(self,mid,points):
         if not await self.check_connection('gamedot'):

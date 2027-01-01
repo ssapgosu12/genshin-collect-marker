@@ -34,7 +34,7 @@ from official_mark import SYNC_SCOPES, sync_maps, reward_for, MAP_NAMES, enabled
 from official_mark import RegistrationSession, OfficialMap, collectible_place, collectible_name, map_place_labels
 
 ROOT = Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parent
-APP_VERSION = '0.2.0-rc32'
+APP_VERSION = '0.2.0-rc32-auth1'
 PATCH_NOTES = (
     '2026-12-31 · v0.2.0-rc32\n• 등록 지도와 탐색 반경을 메인에서 바꿀 수 있습니다.\n• 동기화 비교 결과에서 바로 적용할 항목을 선택할 수 있습니다.\n\n'
     '2026-12-31 · v0.2.0-rc31\n• 최근 등록 위치를 메인에 표시하고 동기화 비교와 적용을 분리했습니다.\n\n'
@@ -1633,7 +1633,17 @@ class App:
                     if '서버 혼잡' in str(exc):status='서버 혼잡'
                     elif 'HTTP 500' in str(exc):status='서버 오류'
                     if status=='확인 실패':
-                        self.messages.put(('info',MAP_NAMES[site]+' 연결 확인 오류 · '+type(exc).__name__))
+                        detail=str(exc)+' '+str(exc.__cause__ or '')
+                        code=re.search(r'HTTP [0-9]{3}|retcode=-?[0-9]{1,8}',detail)
+                        if code:status=code.group().replace('retcode=','API ')
+                        elif 'TargetClosedError' in detail or type(exc).__name__=='TargetClosedError':status='Chrome 종료'
+                        elif 'Timeout' in detail or 'timeout' in detail.lower():status='시간 초과'
+                        elif 'ENOTFOUND' in detail or 'EAI_AGAIN' in detail:status='DNS 오류'
+                        elif 'certificate' in detail.lower():status='인증서 오류'
+                        elif isinstance(exc,FileNotFoundError):status='파일 누락'
+                        elif 'launch_persistent_context' in detail or 'Chrome 창' in detail:status='Chrome 오류'
+                        elif 'schema' in detail or 'entries' in detail or 'JSONDecodeError' in detail:status='응답 형식 오류'
+                        self.messages.put(('info',MAP_NAMES[site]+' 연결 확인 오류 · '+status))
                 self.messages.put(('map_status',(site,status)))
                 results.append(MAP_NAMES[site]+' '+status)
                 if status=='연결됨':connected_sites.add(site)
@@ -1889,7 +1899,7 @@ class App:
                             foreground='#066553' if state=='연결됨' else '#824308')
         missing=[MAP_NAMES[s] for s,v in states.items() if v=='미연결']
         busy=any(v in ('로그인 중','창 닫기 대기') for v in states.values())
-        unavailable=any(v=='확인 실패' for v in states.values())
+        unavailable=any(v not in ('연결됨','확인 전','확인 중…','로그인 중','창 닫기 대기','미연결') for v in states.values())
         self.access.grid_remove()
         self.access_action.pack_forget()
         if not sites or missing or busy or unavailable:

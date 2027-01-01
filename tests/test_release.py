@@ -25,6 +25,21 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(labels,{713:'chest',723:'mora'})
 
 class LoginTests(unittest.IsolatedAsyncioTestCase):
+    async def test_closed_transport_reopens_once_and_auth_errors_do_not_retry(self):
+        import official_mark as om
+        closed=type('TargetClosedError',(om.PlaywrightError,),{})
+        for sequence,expected in (([closed('closed'),set()],2),([closed('closed'),closed('closed')],2),
+                                  ([RuntimeError('retcode=-2004')],1),([RuntimeError('HTTP 403')],1)):
+            session=RegistrationSession()
+            session.open=AsyncMock()
+            session.close=AsyncMock()
+            with patch.object(om.OfficialMap,'read',AsyncMock(side_effect=sequence)):
+                if isinstance(sequence[-1],Exception):
+                    with self.assertRaises(type(sequence[-1])):await session.check_connection('official')
+                else:self.assertTrue(await session.check_connection('official'))
+            self.assertEqual(session.open.await_count,expected)
+            self.assertEqual(session.close.await_count,expected-1)
+
     async def test_waits_for_authenticated_read(self):
         session=RegistrationSession();session.open=AsyncMock();session.page=Mock();session.page.is_closed.return_value=False
         with patch('official_mark.OfficialMap') as client,patch('official_mark.asyncio.sleep',new_callable=AsyncMock):
