@@ -25,6 +25,27 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(labels,{713:'chest',723:'mora'})
 
 class LoginTests(unittest.IsolatedAsyncioTestCase):
+    async def test_connection_report_filters_private_data(self):
+        import official_mark as om
+        secret='PRIVATE_VALUE_987654321'
+        session=RegistrationSession()
+        session.open=AsyncMock()
+        session.page=Mock()
+        response=AsyncMock(status=200,ok=True)
+        response.json.return_value={'retcode':-2004,'message':secret,'data':{'uid':secret}}
+        session.page.context.request.fetch=AsyncMock(return_value=response)
+        with patch.object(om,'_connection_events',om.deque(maxlen=300)):
+            with self.assertRaises(RuntimeError):await session.check_connection('official')
+            om.connection_event('request_error','official',RuntimeError('ENOTFOUND '+secret),cookie=secret)
+            report=om.connection_report(app.APP_VERSION)
+            self.assertNotIn(secret,report)
+            rows=json.loads(report)['events']
+            self.assertIn(200,[x.get('http') for x in rows])
+            self.assertIn(-2004,[x.get('retcode') for x in rows])
+            self.assertEqual(rows[-2]['category'],'enotfound')
+            self.assertEqual(rows[-1]['stage'],'export')
+            session.page.context.request.fetch.assert_awaited_once()
+
     async def test_closed_transport_reopens_once_and_auth_errors_do_not_retry(self):
         import official_mark as om
         closed=type('TargetClosedError',(om.PlaywrightError,),{})

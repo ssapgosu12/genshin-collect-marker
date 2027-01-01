@@ -4,6 +4,9 @@ Uses a dedicated browser profile and the account's ordinary same-site session.
 Never reads/export cookies or changes any marker other than the requested ID.
 """
 import argparse
+import re
+from collections import deque
+from datetime import timedelta
 import asyncio
 import hashlib
 import json
@@ -379,14 +382,17 @@ async def map_request(page,site,url,body=None):
     origin='https://gamedot.org' if site=='gamedot' else 'https://act.hoyolab.com'
     if not url.startswith('https://gamedot.org/api/' if site=='gamedot' else API):
         raise ValueError('지도 요청 주소 오류')
+    probe=body is None and (url.startswith(API+'mark_map_point_list?') or url.endswith('/api/auth/me'))
     wait=0
     for attempt in range(3):
         if wait:await asyncio.sleep(wait)
         try:
+            if probe:connection_event('request',site,attempt=attempt+1)
             response=await page.context.request.fetch(url,method='POST' if body is not None else 'GET',
                 data=body,headers={'Origin':origin,'Referer':origin+'/','Cache-Control':'no-cache'},
                 timeout=9000,max_redirects=0)
             try:
+                if probe:connection_event('response',site,http=response.status)
                 if response.status in (401,403) or 300<=response.status<400:
                     raise RuntimeError(f'{MAP_NAMES[site]} 로그인 또는 권한 확인 필요 (HTTP {response.status})')
                 if site=='gamedot' and response.status in (429,500,502,503,504):
@@ -410,10 +416,12 @@ async def map_request(page,site,url,body=None):
                 if not response.ok:raise RuntimeError(f'{MAP_NAMES[site]} HTTP {response.status}')
                 data=await response.json()
                 if not isinstance(data,dict):raise ValueError('응답 형식')
+                if probe:connection_event('decoded',site,retcode=data.get('retcode'),authenticated=data.get('authenticated') if type(data.get('authenticated'))==bool else None)
                 return data
             finally:
                 await response.dispose()
         except (PlaywrightError,TimeoutError,ValueError) as exc:
+            if probe:connection_event('request_error',site,exc)
             if attempt or body is not None or type(exc).__name__=='TargetClosedError':
                 raise RuntimeError(f'{MAP_NAMES[site]} 응답 확인 실패 · {type(exc).__name__}') from exc
             wait=.3
@@ -625,6 +633,57 @@ async def sync_maps(session,spec,mode,selected,stop,notify,on_removed,on_game_re
 MAP_NAMES={'official':'티바트 공식맵','gamedot':'원신맵스'}
 
 
+# In-memory only. Never store exception text, request data, URLs or response bodies.
+_connection_events=deque(maxlen=300)
+_kst=timezone(timedelta(hours=9))
+
+def connection_event(stage,site='',error=None,**values):
+    row={'kst':datetime.now(_kst).isoformat(timespec='milliseconds'),'stage':stage}
+    if site in MAP_NAMES:row['site']=site
+    for key,value in values.items():
+        if type(value) in (bool,int) and abs(value)<2**32:row[key]=value
+    if error is not None:
+        cause=error.__cause__ or error
+        text=(str(error)+' '+str(cause)).lower()
+        for key,exc in [('error',error),('cause',cause)]:
+            kind=type(exc).__name__
+            row[key]=kind if kind in ('RuntimeError','TimeoutError','Error','TargetClosedError',
+                'FileNotFoundError','PermissionError','JSONDecodeError','TypeError','ValueError',
+                'ConnectionError','OSError','KeyError','AttributeError','BrokenPipeError','NotImplementedError') else 'other'
+            code=getattr(exc,'winerror',None)
+            if type(code)==int:row['winerror']=code
+        row['category']=next((k for k in ('enotfound','eai_again','econnreset','econnrefused','etimedout',
+            'certificate','unable_to_verify','self_signed','tls','proxy','timeout','targetclosederror',
+            'has been closed','processsingleton','user data directory','executable doesn','access is denied',
+            'launch_persistent_context','did not find','schema','entries','retcode=-2004','jsondecodeerror')
+            if k in text),'other')
+        for code in ('err_connection_reset','err_connection_closed','err_name_not_resolved',
+                     'err_proxy_connection_failed','err_cert_authority_invalid','err_network_changed',
+                     'err_internet_disconnected','err_socket_not_connected','err_access_denied',
+                     'err_timed_out','err_connection_refused','err_ssl_protocol_error','eacces',
+                     'eperm','enoent','epipe','err_module_not_found','cannot find module',
+                     'driver connection closed','failed to launch','failed to start'):
+            if code in text:
+                row['reason']=code
+                break
+        tb=error.__traceback__
+        frames=[]
+        while tb:
+            if tb.tb_frame.f_globals.get('__name__') in (__name__,'capture_app','__main__'):
+                frames.append(tb.tb_lineno)
+            tb=tb.tb_next
+        row['lines']=frames[-6:]
+    _connection_events.append(row)
+
+def connection_report(version):
+    profile=ROOT/'official-browser-profile'
+    connection_event('export',profile=profile.is_dir(),profile_locked=chrome_profile_busy(),
+                     local_state=(profile/'Local State').is_file(),windows_build=sys.getwindowsversion().build,
+                     packaged=bool(getattr(sys,'frozen',False)))
+    events=_connection_events.copy()
+    return json.dumps({'version':version,'events':list(events)},ensure_ascii=False,indent=2)
+
+
 def enabled_maps(settings):
     return [site for site in MAP_NAMES if settings.get(site+'_enabled',site=='official')]
 
@@ -687,7 +746,9 @@ class RegistrationSession:
             await self.close()
             if chrome_profile_busy():
                 raise RuntimeError('앱 전용 Chrome 창을 모두 닫은 후 다시 확인하세요.')
+            connection_event('driver_start',site,visible=visible)
             self.runtime=await async_playwright().start()
+            connection_event('browser_start',site)
             try:
                 self.browser=await self.runtime.chromium.launch_persistent_context(
                     str(ROOT/'official-browser-profile'),channel='chrome',headless=not visible,
@@ -695,6 +756,9 @@ class RegistrationSession:
             except Exception:
                 await self.close()
                 raise
+            version=getattr(getattr(self.browser,'browser',None),'version','')
+            parts=version.split('.') if isinstance(version,str) else []
+            connection_event('browser_ready',site,**{'chrome_'+str(i):int(x) for i,x in enumerate(parts[:4]) if re.fullmatch('[0-9]{1,6}',x)})
             self.visible=visible
             page=self.browser.pages[0] if self.browser.pages else await self.browser.new_page()
         if not visible:
@@ -721,6 +785,7 @@ class RegistrationSession:
         paths=[Path(os.environ[key])/'Google/Chrome/Application/chrome.exe'
                for key in ('ProgramFiles','ProgramFiles(x86)','LOCALAPPDATA') if os.environ.get(key)]
         chrome=next((path for path in paths if path.is_file()),None)
+        connection_event('login_prepare',chrome_found=chrome is not None,official='official' in sites,gamedot='gamedot' in sites)
         if chrome is None:raise RuntimeError('로그인에 필요한 Google Chrome을 찾지 못했습니다.')
         urls={'official':MAP+'#/map/2','gamedot':'https://gamedot.org/genshin/map/teyvat'}
         targets=[urls[site] for site in sites]
@@ -728,6 +793,7 @@ class RegistrationSession:
         await self.close()
         process=subprocess.Popen([str(chrome),'--user-data-dir='+str(ROOT/'official-browser-profile'),
                                   '--disable-background-mode','--no-first-run','--new-window',*targets])
+        connection_event('login_window_started')
         notify('일반 Chrome에서 로그인한 다음 열려 있는 앱 전용 Chrome 창을 모두 닫으세요. 닫으면 연결을 확인합니다.')
         # An elevated launcher may exit immediately after handing off to Chrome.
         # Allow the real browser to acquire the profile before re-opening it.
@@ -741,26 +807,33 @@ class RegistrationSession:
                 handed_off=True
                 break
             await asyncio.sleep(.2)
+        connection_event('launcher_exit',exit_code=process.returncode,handed_off=handed_off)
         while handed_off and chrome_profile_busy():
             if stop.is_set():return
             await asyncio.sleep(.5)
+        connection_event('login_window_closed')
         if process.returncode and not handed_off:
             raise RuntimeError('Chrome 로그인 창이 정상적으로 종료되지 않았습니다. 창을 닫고 다시 시도하세요.')
 
     async def check_connection(self,site,visible=False):
         for attempt in range(2):
             try:
+                connection_event('check',site,attempt=attempt+1,reuse=self.browser is not None)
                 await self.open(visible=visible,site=site)
+                connection_event('context_ready',site)
                 if site=='official':
                     await OfficialMap(self.page,2).read()
                     return True
                 authenticated=(await gamedot_request(self.gamedot_page,'/api/auth/me')).get('authenticated')
                 if type(authenticated)!=bool:raise RuntimeError('원신맵스 인증 응답 형식 오류')
                 return authenticated
-            except (PlaywrightError,RuntimeError) as exc:
+            except Exception as exc:
+                connection_event('check_error',site,exc)
+                if not isinstance(exc,(PlaywrightError,RuntimeError)):raise
                 # The tab can outlive its request context. Only repeat the read-only probe.
                 cause=exc.__cause__ or exc
                 if visible or attempt or type(cause).__name__!='TargetClosedError':raise
+                connection_event('reopen',site)
                 await self.close()
 
     async def game_remaining(self,mid,points):

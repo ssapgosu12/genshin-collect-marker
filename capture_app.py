@@ -23,7 +23,8 @@ import wave
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
+from official_mark import connection_event, connection_report
 
 from PIL import Image, ImageChops, ImageEnhance, ImageDraw, ImageTk
 # Keep the minimap worker single-threaded before NumPy loads its BLAS runtime.
@@ -34,8 +35,9 @@ from official_mark import SYNC_SCOPES, sync_maps, reward_for, MAP_NAMES, enabled
 from official_mark import RegistrationSession, OfficialMap, collectible_place, collectible_name, map_place_labels
 
 ROOT = Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parent
-APP_VERSION = '0.2.0-rc32-auth1'
+APP_VERSION = '0.2.0-rc32-auth2'
 PATCH_NOTES = (
+    '2027-01-01 · v0.2.0-rc32-auth2\n• 설정의 계정 연결에서 이번 실행의 진단 로그를 파일로 저장할 수 있습니다.\n\n'
     '2026-12-31 · v0.2.0-rc32\n• 등록 지도와 탐색 반경을 메인에서 바꿀 수 있습니다.\n• 동기화 비교 결과에서 바로 적용할 항목을 선택할 수 있습니다.\n\n'
     '2026-12-31 · v0.2.0-rc31\n• 최근 등록 위치를 메인에 표시하고 동기화 비교와 적용을 분리했습니다.\n\n'
     '2026-12-30 · v0.2.0-rc30\n'
@@ -1598,10 +1600,12 @@ class App:
         session.progress=lambda text:self.messages.put(('setup_pending',text))
         connected_sites=set()
         def check_sites(sites,visible=False,token=None):
+            connection_event('begin',login=visible,official='official' in sites,gamedot='gamedot' in sites)
             manual=visible
             if session.browser is None and chrome_profile_busy():
                 for site in sites:self.messages.put(('map_status',(site,'창 닫기 대기')))
                 self.messages.put(('setup_pending','앱 전용 Chrome에서 로그인을 마치고 해당 창을 모두 닫으세요. 닫으면 자동 확인합니다.'))
+                connection_event('waiting_profile')
                 while chrome_profile_busy():
                     if self.stop.wait(.5):
                         session.login_abandoned=True
@@ -1617,7 +1621,8 @@ class App:
                     loop.run_until_complete(session.login_in_chrome(sites,self.stop,progress))
                     if self.stop.is_set():session.login_abandoned=True
                     sites=list(dict.fromkeys([*session.enabled(),*sites]))
-                except Exception:
+                except Exception as exc:
+                    connection_event('login_error',error=exc)
                     for site in sites:self.messages.put(('map_status',(site,'확인 실패')))
                     raise
             results=[]
@@ -1644,6 +1649,7 @@ class App:
                         elif 'launch_persistent_context' in detail or 'Chrome 창' in detail:status='Chrome 오류'
                         elif 'schema' in detail or 'entries' in detail or 'JSONDecodeError' in detail:status='응답 형식 오류'
                         self.messages.put(('info',MAP_NAMES[site]+' 연결 확인 오류 · '+status))
+                connection_event('result',site,connected=status=='연결됨',signed_out=status=='미연결')
                 self.messages.put(('map_status',(site,status)))
                 results.append(MAP_NAMES[site]+' '+status)
                 if status=='연결됨':connected_sites.add(site)
@@ -2629,6 +2635,7 @@ class App:
         def check(sites,visible=False):
             if any(v.get() in ('로그인 중','창 닫기 대기','확인 중…') for v in self.map_status.values()):return
             for site in sites:self.map_status[site].set('로그인 중' if visible else '확인 중…')
+            connection_event('queued',login=visible,official='official' in sites,gamedot='gamedot' in sites)
             self.recognize_jobs.put(('connections',list(sites),visible))
         def save_choice(key,value,display):
             updated=dict(self.settings)
@@ -2653,7 +2660,21 @@ class App:
         map_row('official',2)
         ttk.Separator(panel).grid(row=3,column=0,sticky='ew',pady=10)
         ttk.Label(panel,text='로그인 후 전용 Chrome 창을 닫으세요.').grid(row=4,column=0,sticky='w')
-        ttk.Button(panel,text='연결 상태 새로고침',style='Quiet.TButton',command=lambda:check(MAP_NAMES)).grid(row=5,column=0,pady=(12,0))
+        def export_log():
+            target=filedialog.asksaveasfilename(parent=dialog,title='이번 실행의 연결 진단 로그 저장',
+                initialfile=time.strftime('map-login-%Y%m%d-%H%M%S.txt'),defaultextension='.txt',
+                filetypes=[('텍스트 파일','*.txt')])
+            if not target:return
+            try:
+                Path(target).write_text(connection_report(APP_VERSION),encoding='utf8')
+            except OSError:
+                messagebox.showerror('저장 실패','쓰기 가능한 다른 폴더를 선택하세요.',parent=dialog)
+                return
+            messagebox.showinfo('진단 로그 저장 완료','이번 실행의 연결 기록을 저장했습니다. 자동으로 전송되지 않습니다.',parent=dialog)
+        actions=ttk.Frame(panel)
+        actions.grid(row=5,column=0,pady=(12,0))
+        ttk.Button(actions,text='연결 상태 새로고침',style='Quiet.TButton',command=lambda:check(MAP_NAMES)).pack(side='left')
+        ttk.Button(actions,text='진단 로그 저장',style='Quiet.TButton',command=export_log).pack(side='left',padx=(6,0))
         options=ttk.LabelFrame(panel,text='상자 위치 탐색 · 즉시 저장',padding=8)
         options.grid(row=6,column=0,sticky='ew',pady=4)
         basis=tk.StringVar(dialog,value=self.settings['search_basis'])
