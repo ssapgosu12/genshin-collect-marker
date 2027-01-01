@@ -35,8 +35,9 @@ from official_mark import SYNC_SCOPES, sync_maps, reward_for, MAP_NAMES, enabled
 from official_mark import RegistrationSession, OfficialMap, collectible_place, collectible_name, map_place_labels
 
 ROOT = Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parent
-APP_VERSION = '0.2.0-rc32-auth2'
+APP_VERSION = '0.2.0-rc32-auth3'
 PATCH_NOTES = (
+    '2027-01-01 · v0.2.0-rc32-auth3\n• 지도 드라이버 시작 실패 시 전용 Chrome으로 연결합니다. 로그인은 일반 Chrome에서 진행합니다.\n\n'
     '2027-01-01 · v0.2.0-rc32-auth2\n• 설정의 계정 연결에서 이번 실행의 진단 로그를 파일로 저장할 수 있습니다.\n\n'
     '2026-12-31 · v0.2.0-rc32\n• 등록 지도와 탐색 반경을 메인에서 바꿀 수 있습니다.\n• 동기화 비교 결과에서 바로 적용할 항목을 선택할 수 있습니다.\n\n'
     '2026-12-31 · v0.2.0-rc31\n• 최근 등록 위치를 메인에 표시하고 동기화 비교와 적용을 분리했습니다.\n\n'

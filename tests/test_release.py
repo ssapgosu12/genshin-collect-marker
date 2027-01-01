@@ -46,6 +46,23 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rows[-1]['stage'],'export')
             session.page.context.request.fetch.assert_awaited_once()
 
+    async def test_driver_failure_uses_only_background_map_requests(self):
+        import official_mark as om
+        session=RegistrationSession()
+        driver=Mock()
+        driver.start=AsyncMock(side_effect=Exception('driver connection closed'))
+        client=Mock()
+        client.is_closed.return_value=False
+        client.close=AsyncMock()
+        with patch.object(om,'async_playwright',return_value=driver),patch.object(om,'chrome_profile_busy',return_value=False),patch.object(om,'_MapChrome',return_value=client) as chrome,patch.object(om.OfficialMap,'read',AsyncMock(return_value={1})),patch.object(om,'gamedot_request',AsyncMock(return_value={'authenticated':False})):
+            self.assertTrue(await session.check_connection('official'))
+            self.assertFalse(await session.check_connection('gamedot'))
+            await session.close()
+            client.close.assert_awaited_once()
+            with self.assertRaisesRegex(Exception,'driver connection closed'):
+                await session.open(visible=True)
+            chrome.assert_called_once()
+
     async def test_closed_transport_reopens_once_and_auth_errors_do_not_retry(self):
         import official_mark as om
         closed=type('TargetClosedError',(om.PlaywrightError,),{})

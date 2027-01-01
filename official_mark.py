@@ -705,6 +705,126 @@ def chrome_profile_busy():
     return False
 
 
+class _MapChrome:
+    """Read and update map state only after interactive Chrome has released the app profile."""
+    def __init__(self,chrome):
+        import msvcrt
+        self.context=self.request=self
+        self.gate=asyncio.Lock()
+        self.seq=0
+        self.tabs={}
+        self.buffer=bytearray()
+        self.proc=None
+        r,self.out=os.pipe()
+        try:self.inp,w=os.pipe()
+        except OSError:
+            os.close(r);os.close(self.out)
+            raise
+        try:
+            handles=[msvcrt.get_osfhandle(fd) for fd in (r,w)]
+            info=subprocess.STARTUPINFO()
+            info.lpAttributeList={'handle_list':handles}
+            for h in handles:os.set_handle_inheritable(h,True)
+            self.proc=subprocess.Popen([str(chrome),'--user-data-dir='+str(ROOT/'official-browser-profile'),
+                '--headless','--no-first-run','--disable-background-mode','--remote-debugging-pipe',
+                '--remote-debugging-io-pipes='+','.join(map(str,handles)),'about:blank'],
+                startupinfo=info,close_fds=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,creationflags=subprocess.CREATE_NO_WINDOW)
+        except BaseException:
+            os.close(self.inp);os.close(self.out)
+            raise
+        finally:
+            os.close(r);os.close(w)
+
+    def is_closed(self):
+        return self.proc.poll() is not None
+
+    def _call(self,method,params=None,session=None):
+        self.seq+=1
+        msg=dict(id=self.seq,method=method,params=params or {})
+        if session:msg['sessionId']=session
+        raw=json.dumps(msg).encode()+b'\0'
+        while raw:
+            sent=os.write(self.out,raw)
+            if not sent:raise ConnectionError('Chrome 연결 종료')
+            raw=raw[sent:]
+        while True:
+            while b'\0' not in self.buffer:
+                chunk=os.read(self.inp,65536)
+                if not chunk:raise ConnectionError('Chrome 종료')
+                self.buffer.extend(chunk)
+                if len(self.buffer)>32<<20:raise ValueError('지도 응답 크기 초과')
+            end=self.buffer.index(0)
+            packet=json.loads(self.buffer[:end])
+            del self.buffer[:end+1]
+            if packet.get('id')!=self.seq:continue
+            if 'error' in packet:raise RuntimeError('Chrome 지도 탭 오류')
+            return packet['result']
+
+    def _fetch(self,origin,url,data):
+        if origin not in self.tabs:
+            target=self._call('Target.createTarget',{'url':'about:blank'})['targetId']
+            sid=self._call('Target.attachToTarget',dict(targetId=target,flatten=True))['sessionId']
+            nav=self._call('Page.navigate',{'url':origin+'/robots.txt'},sid)
+            if nav.get('errorText'):raise RuntimeError('Chrome '+nav['errorText'][:60])
+            for _ in range(100):
+                state=self._call('Runtime.evaluate',dict(expression='location.origin',returnByValue=True),sid)
+                if state['result'].get('value')==origin:break
+                time.sleep(.05)
+            else:raise RuntimeError('지도 주소 확인 실패')
+            self.tabs[origin]=sid
+        sid=self.tabs[origin]
+        js="""async ([origin,url,data])=>{
+          if(location.origin!==origin)throw Error();
+          const opts={credentials:'include',redirect:'error',cache:'no-store',signal:AbortSignal.timeout(9000)};
+          if(data!==null)Object.assign(opts,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
+          const r=await fetch(url,opts);
+          return [r.status,r.headers.get('retry-after')||'',r.headers.get('content-type')||'',await r.text()];
+        }"""
+        reply=self._call('Runtime.evaluate',dict(expression='('+js+')('+json.dumps([origin,url,data])+')',
+                         awaitPromise=True,returnByValue=True),sid)
+        if 'exceptionDetails' in reply:raise ConnectionError('Chrome 지도 응답 확인 실패')
+        return reply['result']['value']
+
+    async def fetch(self,url,*,method,data,headers,timeout,max_redirects):
+        origin=headers['Origin']
+        if (origin,url.startswith(API),url.startswith('https://gamedot.org/api/')) not in (
+                ('https://act.hoyolab.com',True,False),('https://gamedot.org',False,True)):
+            raise ValueError('지도 요청 주소 오류')
+        async with self.gate:
+            if self.is_closed():raise PlaywrightError('Chrome 종료')
+            task=asyncio.create_task(asyncio.to_thread(self._fetch,origin,url,data))
+            try:
+                status,delay,mime,body=await asyncio.wait_for(asyncio.shield(task),20)
+            except (asyncio.CancelledError,TimeoutError):
+                if not self.is_closed():self.proc.terminate()
+                await asyncio.gather(task,return_exceptions=True)
+                raise
+            except (OSError,RuntimeError,KeyError) as exc:
+                connection_event('chrome_request_error','official' if url.startswith(API) else 'gamedot',exc,exit_code=self.proc.poll())
+                raise PlaywrightError('Chrome 지도 연결 실패') from exc
+        class Response:
+            async def text(self):return body
+            async def json(self):return json.loads(body)
+            async def dispose(self):pass
+        result=Response()
+        result.status=status
+        result.ok=200<=status<300
+        result.headers={'retry-after':delay,'content-type':mime}
+        return result
+
+    async def close(self):
+        async with self.gate:
+            if not self.is_closed():
+                try:os.write(self.out,b'{"id":0,"method":"Browser.close"}\0')
+                except OSError:pass
+            os.close(self.out);os.close(self.inp)
+            try:await asyncio.to_thread(self.proc.wait,5)
+            except subprocess.TimeoutExpired:
+                self.proc.terminate()
+                await asyncio.to_thread(self.proc.wait,3)
+
+
 class RegistrationSession:
     """One browser on the existing sequential worker; targets live in capture JSON."""
     def __init__(self):
@@ -720,6 +840,7 @@ class RegistrationSession:
         self.automatic=False
         self.server_retry={}
         self.open_lock=asyncio.Lock()
+        self.use_map_chrome=False
 
     async def open(self, visible=False, site='official'):
         async with self.open_lock:
@@ -746,8 +867,34 @@ class RegistrationSession:
             await self.close()
             if chrome_profile_busy():
                 raise RuntimeError('앱 전용 Chrome 창을 모두 닫은 후 다시 확인하세요.')
-            connection_event('driver_start',site,visible=visible)
-            self.runtime=await async_playwright().start()
+            if visible or not self.use_map_chrome:
+                connection_event('driver_start',site,visible=visible)
+                manager=async_playwright()
+                try:
+                    self.runtime=await manager.start()
+                except Exception as exc:
+                    connection=getattr(manager,'_connection',None)
+                    init=getattr(connection,'_init_task',None)
+                    if isinstance(init,asyncio.Task):
+                        if not init.done():init.cancel()
+                        await asyncio.gather(init,return_exceptions=True)
+                    transport=getattr(connection,'_transport',None)
+                    proc=getattr(transport,'_proc',None)
+                    if isinstance(proc,asyncio.subprocess.Process) and proc.returncode is None:
+                        try:await asyncio.wait_for(proc.wait(),.5)
+                        except TimeoutError:
+                            if proc.returncode is None:proc.kill()
+                            await proc.wait()
+                    connection_event('driver_failed',site,exc,exit_code=getattr(proc,'returncode',None))
+                    if visible or sys.platform!='win32':raise
+                    self.use_map_chrome=True
+            if self.use_map_chrome and not visible:
+                chrome=self._chrome()
+                if not chrome:raise RuntimeError('Google Chrome을 찾지 못했습니다.')
+                if chrome_profile_busy():raise RuntimeError('앱 전용 Chrome 창을 닫으세요.')
+                connection_event('chrome_direct',site)
+                self.browser=self.page=self.gamedot_page=_MapChrome(chrome)
+                return
             connection_event('browser_start',site)
             try:
                 self.browser=await self.runtime.chromium.launch_persistent_context(
@@ -780,11 +927,15 @@ class RegistrationSession:
             await page.goto(MAP+f'#/map/2?shown_types={shown}&zoom=-3.00',wait_until='domcontentloaded',timeout=60000)
             self.page=page
 
-    async def login_in_chrome(self,sites,stop,notify):
-        # Chrome owns the app profile exclusively throughout interactive sign-in.
+    @staticmethod
+    def _chrome():
         paths=[Path(os.environ[key])/'Google/Chrome/Application/chrome.exe'
                for key in ('ProgramFiles','ProgramFiles(x86)','LOCALAPPDATA') if os.environ.get(key)]
-        chrome=next((path for path in paths if path.is_file()),None)
+        return next((path for path in paths if path.is_file()),None)
+
+    async def login_in_chrome(self,sites,stop,notify):
+        # Chrome owns the app profile exclusively throughout interactive sign-in.
+        chrome=self._chrome()
         connection_event('login_prepare',chrome_found=chrome is not None,official='official' in sites,gamedot='gamedot' in sites)
         if chrome is None:raise RuntimeError('로그인에 필요한 Google Chrome을 찾지 못했습니다.')
         urls={'official':MAP+'#/map/2','gamedot':'https://gamedot.org/genshin/map/teyvat'}

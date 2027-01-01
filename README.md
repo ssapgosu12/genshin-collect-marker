@@ -2,7 +2,7 @@
 
 상자를 열고 **`-` 키 한 번**. 화면 속 지도에서 현재 위치를 찾아 **티바트 공식맵**과 **원신맵스(게임닷)** 에 획득 표시를 남깁니다. 한 곳만 사용해도 됩니다.
 
-[**Windows x64 다운로드**](https://github.com/ssapgosu12/genshin-collect-marker/releases/download/v0.2.0-rc32-auth2/GenshinCollectMarker-v0.2.0-rc32-auth2-windows-x64.zip) · [rc32-auth2 변경 사항과 체크섬](https://github.com/ssapgosu12/genshin-collect-marker/releases/tag/v0.2.0-rc32-auth2) · [티바트 공식맵](https://act.hoyolab.com/ys/app/interactive-map/index.html?lang=ko-kr) · [원신맵스](https://gamedot.org/genshin/map/teyvat)
+[**Windows x64 다운로드**](https://github.com/ssapgosu12/genshin-collect-marker/releases/download/v0.2.0-rc32-auth3/GenshinCollectMarker-v0.2.0-rc32-auth3-windows-x64.zip) · [rc32-auth3 변경 사항과 체크섬](https://github.com/ssapgosu12/genshin-collect-marker/releases/tag/v0.2.0-rc32-auth3) · [티바트 공식맵](https://act.hoyolab.com/ys/app/interactive-map/index.html?lang=ko-kr) · [원신맵스](https://gamedot.org/genshin/map/teyvat)
 
 ![수집 후 단축키를 누르는 게임 화면. UID와 여행자 이름은 가렸습니다.](docs/images/intro-game.png)
 
@@ -15,18 +15,20 @@
 <summary><strong>How to install · 설치와 첫 로그인</strong></summary>
 
 1. Windows 11 x64에서 Google Chrome을 설치합니다. 위의 Windows ZIP을 내려받아 쓰기 가능한 새 폴더에 **전체 압축 해제**합니다. GitHub의 Source code ZIP에는 실행 파일이 없습니다.
-2. `GenshinCollectMarker.exe`를 실행합니다. 프로그램은 자체 발급 인증서로 서명돼 있어 Windows가 발급자를 신뢰하지 않을 수 있습니다. 내려받은 ZIP은 PowerShell의 `Get-FileHash .\GenshinCollectMarker-v0.2.0-rc32-auth2-windows-x64.zip`으로 계산한 값과 릴리스의 SHA256SUMS를 대조할 수 있습니다.
+2. `GenshinCollectMarker.exe`를 실행합니다. 프로그램은 자체 발급 인증서로 서명돼 있어 Windows가 발급자를 신뢰하지 않을 수 있습니다. 내려받은 ZIP은 PowerShell의 `Get-FileHash .\GenshinCollectMarker-v0.2.0-rc32-auth3-windows-x64.zip`으로 계산한 값과 릴리스의 SHA256SUMS를 대조할 수 있습니다.
 3. 메인 화면의 **등록처**에서 사용할 지도를 체크합니다. 변경 즉시 저장됩니다. 처음에는 공식맵만 켜져 있습니다. 두 지도 모두 사용하려면 원신맵스도 켜세요.
 4. 미연결 지도에 표시되는 **로그인**을 눌러 앱 전용 Chrome에서 로그인합니다. 로그인 창을 모두 닫으면 앱이 연결을 확인합니다. 평소에 쓰는 브라우저와 앱의 로그인 상태는 별개입니다.
 5. 메인 화면에서 **등록처 체크**와 **연결됨**을 각각 확인하세요. 이후에는 **지도 열기** 창을 열어 둔 상태로도 등록할 수 있습니다.
 
-**rc32 또는 rc32-auth1 사용자는 [진단 패치](https://github.com/ssapgosu12/genshin-collect-marker/releases/download/v0.2.0-rc32-auth2/rc32-auth2.zip)만 받아도 됩니다.** 앱과 전용 Chrome을 닫고 기존 EXE 옆에 압축을 푼 뒤 `GenshinCollectMarker-rc32-auth2.exe`를 실행하세요. 기존 바로가기는 이전 EXE를 실행하므로 새 파일로 변경하세요.
+**rc32, rc32-auth1 또는 rc32-auth2 사용자는 [연결 복구 패치](https://github.com/ssapgosu12/genshin-collect-marker/releases/download/v0.2.0-rc32-auth3/rc32-auth3.zip)만 받아도 됩니다.** 앱과 전용 Chrome을 닫고 기존 EXE 옆에 압축을 푼 뒤 `GenshinCollectMarker-rc32-auth3.exe`를 실행하세요. 기존 바로가기는 이전 EXE를 실행하므로 새 파일로 변경하세요.
 
 다른 버전에서 업데이트할 때는 앱과 전용 Chrome을 종료합니다. 새 폴더에 압축을 풀고 같은 PC와 Windows 계정에서 기존 `capture-settings.json`, `captures`, `official-browser-profile`만 옮기세요. 다른 PC에서는 새로 로그인하세요. 기존 폴더는 동작을 확인할 때까지 보관하세요.
 
+지도 연결을 확인할 때 Playwright 드라이버가 시작되지 않으면 앱 전용 Chrome에서 지도에 직접 연결합니다. 게임닷 Google 로그인은 일반 Chrome 창에서 직접 진행합니다. 로그인 창을 닫은 뒤 저장된 세션으로 연결을 확인합니다.
+
 ### 연결 확인이 실패하면
 
-1. 창 제목에 **rc32-auth2**가 표시되는지 확인합니다. **설정 → 계정 연결**에서 문제가 있는 지도에 로그인하고 앱 전용 Chrome 창을 닫습니다.
+1. 창 제목에 **rc32-auth3**가 표시되는지 확인합니다. **설정 → 계정 연결**에서 문제가 있는 지도에 로그인하고 앱 전용 Chrome 창을 닫습니다.
 2. **연결 상태 새로고침**을 누릅니다. 실패가 표시되거나 확인 중에 멈추면 앱을 종료하기 전에 **진단 로그 저장**을 누릅니다.
 3. 저장할 위치를 선택합니다. `map-login-*.txt` 파일만 수동으로 공유하세요. 앱 폴더나 브라우저 프로필은 보내지 마세요.
 
